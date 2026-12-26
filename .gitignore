@@ -43,3 +43,8 @@ infohash.txt
 
 # 本地临时产物（打包暂存、打点副本、基准输出）
 artifacts/
+
+# 本地工作记录、项目记忆与本地 NuGet 缓存（仅本机使用，不入库）
+.fixwork/
+.workbuddy/
+tools/nuget-cache/
