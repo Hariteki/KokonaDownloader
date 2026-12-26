@@ -32,8 +32,7 @@ $extSrc = Join-Path $root "extension-v2"
 $extOut = Join-Path $dist "KokonaExtension"
 if (Test-Path $extOut) { Remove-Item $extOut -Recurse -Force }
 New-Item -ItemType Directory -Path $extOut | Out-Null
-# 现行版本是 extension-v2；extension/ 是已废弃的第一版，只留作历史参考。
-# 只复制扩展运行时内容：test/、package.json 等开发文件不得进入发布包
+# 发布 extension-v2；只复制扩展运行时内容：test/、package.json 等开发文件不得进入发布包
 foreach ($item in @("manifest.json", "lib", "sw", "ui", "icons")) {
     $src = Join-Path $extSrc $item
     if (Test-Path $src) {
