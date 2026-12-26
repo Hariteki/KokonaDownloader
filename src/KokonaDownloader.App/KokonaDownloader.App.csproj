@@ -46,7 +46,7 @@
 
   <ItemGroup>
     <None Include="..\..\vendor\aria2\aria2c.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="aria2c.exe" />
-    <!-- 托盘底图与窗口/任务栏图标（titlebar-tray 造型）：随发布输出，单文件打包时嵌入 exe -->
+    <!-- 托盘底图（小箭头 tray.png）与窗口/任务栏大图标（tray.ico，同应用海兔图标）：随发布输出，单文件打包时嵌入 exe -->
     <None Include="..\..\icons\titlebar-tray\tray.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="icons\tray.ico" />
     <None Include="..\..\icons\titlebar-tray\icon-32.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Link="icons\tray.png" />
   </ItemGroup>
