@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- GBK / windows-1252 等非 UTF-8 字符集的 Content-Disposition 文件名需要代码页编码提供程序 -->
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 只为让测试直接验证内部工具方法（磁盘预检、长路径前缀），不必把它们变成公开 API -->
+    <InternalsVisibleTo Include="KokonaDownloader.Core.Tests" />
+    <!-- UI 层需要读取 SettingsStore.LastError/LoadFailed 以提示保存失败与跳过启动覆盖，不扩大公开 API -->
+    <InternalsVisibleTo Include="KokonaDownloader" />
+  </ItemGroup>
+
+</Project>

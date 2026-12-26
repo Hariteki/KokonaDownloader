@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    body { width: 320px; padding: 16px; }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 2px 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .brand img {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+    .brand .name { font-size: 15px; font-weight: 650; letter-spacing: 0.01em; white-space: nowrap; }
+    .dot {
+      flex: 0 0 auto;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.32);
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+    .dot.on { background: var(--green); box-shadow: 0 0 0 3px rgba(61, 220, 132, 0.16), 0 0 10px rgba(61, 220, 132, 0.5); }
+    .dot.err { background: var(--red); box-shadow: 0 0 0 3px rgba(255, 123, 123, 0.16); }
+    .dot.paused { background: var(--amber); box-shadow: 0 0 0 3px rgba(255, 192, 107, 0.16); }
+
+    .toggle {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 2px 2px 14px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle .label { font-size: 13px; font-weight: 600; letter-spacing: 0.01em; }
+    .toggle .track {
+      flex: 0 0 auto;
+      position: relative;
+      width: 42px;
+      height: 24px;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: background 0.18s ease;
+    }
+    .toggle.off .track { background: rgba(255, 255, 255, 0.17); }
+    .toggle .knob {
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      transform: translateX(18px);
+      transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+    .toggle.off .knob { transform: translateX(0); }
+    .toggle:focus-visible { box-shadow: none; outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 8px; }
+
+    .stack { display: flex; flex-direction: column; gap: 9px; }
+    .row { margin: 0; }
+
+    .btn.site { color: #ffd28a; background: rgba(255, 178, 72, 0.10); border-color: rgba(255, 178, 72, 0.22); }
+    .btn.site:hover:not(:disabled) { background: rgba(255, 178, 72, 0.16); border-color: rgba(255, 178, 72, 0.34); }
+    .btn.site.bypassed { color: #ff9d9d; background: rgba(255, 107, 107, 0.12); border-color: rgba(255, 107, 107, 0.30); }
+    .btn.site.bypassed:hover:not(:disabled) { background: rgba(255, 107, 107, 0.18); border-color: rgba(255, 107, 107, 0.42); }
+
+    .site-hint {
+      margin: 7px 0 0;
+      text-align: center;
+      font-size: 11px;
+      line-height: 1.35;
+      letter-spacing: 0.01em;
+      color: var(--red);
+    }
+    .site-hint[hidden] { display: none; }
+
+    .footer {
+      display: flex;
+      justify-content: center;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--stroke);
+    }
+    .link {
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-2);
+      text-decoration: none;
+      cursor: pointer;
+      transition: color 0.15s ease, background 0.15s ease;
+    }
+    .link:hover { color: var(--text); background: var(--surface); }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img src="../icons/icon32.png" alt="">
+      <span class="name">海兔下载器</span>
+    </div>
+    <span id="dot" class="dot" title=""></span>
+  </header>
+
+  <div class="toggle" id="captureToggle" role="switch" aria-checked="true" tabindex="0">
+    <div class="label">自动接管浏览器下载</div>
+    <div class="track"><div class="knob"></div></div>
+  </div>
+
+  <div class="stack">
+    <div class="row">
+      <button id="siteBypass" class="btn site">不要接管本网站下载</button>
+      <p id="siteHint" class="site-hint" hidden>已关闭接管本网站的下载</p>
+    </div>
+
+    <div class="row" id="pairRow" style="display:none">
+      <button id="paste" class="btn primary">粘贴密钥并连接</button>
+    </div>
+
+    <div class="row" id="grantRow">
+      <button id="grant" class="btn">授权访问网站</button>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <a class="link" id="options" href="#">更多设置</a>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

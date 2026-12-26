@@ -1,0 +1,20 @@
+<UserControl
+    x:Class="KokonaDownloader.App.BtPieceGrid"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel Spacing="6">
+        <!-- 整张方块矩阵由三条 Path 一次性绘制（未完成 / 部分完成 / 已完成各一条），
+             不再为每个方块实例化一个带 PathGeometry 的 SquircleBorder。
+             原先每行最多 400 个小控件：切换筛选、列表回收/新建模板行时会在 UI 线程卡顿约 1 秒。 -->
+        <Grid x:Name="CanvasHost" Visibility="Collapsed" HorizontalAlignment="Left" VerticalAlignment="Top">
+            <Path x:Name="EmptyPath" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top"
+                  IsHitTestVisible="False"/>
+            <Path x:Name="PartialPath" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top"
+                  IsHitTestVisible="False"/>
+            <Path x:Name="DonePath" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top"
+                  IsHitTestVisible="False"/>
+        </Grid>
+        <TextBlock x:Name="MetaText" FontSize="11" TextWrapping="NoWrap" Visibility="Collapsed"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+    </StackPanel>
+</UserControl>
