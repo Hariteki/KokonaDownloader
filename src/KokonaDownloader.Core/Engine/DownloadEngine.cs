@@ -2036,13 +2036,6 @@ public sealed class DownloadEngine : IAsyncDisposable
     }
 
     /// <summary>
-    /// 清空任务列表：移除全部任务与本地记录，**不删除已下载的文件**。
-    /// 返回实际清掉的条数。
-    ///
-    /// 与逐个 RemoveAsync 的区别：这里不做"每个任务等 250ms×N 次清理结果"的重试，
-    /// 而是"活动的先移除、stopped 结果一次 purge"，否则几十个任务会把界面卡住十几秒。
-    /// </summary>
-    /// <summary>
     /// 清理"任务已不存在、断点还留在盘上"的孤儿文件（旧版本删除下载中任务时会漏，一个任务漏几十 MB）。
     ///
     /// **只能由 AppHost 在启动时调用**：清理依据是"本引擎的 store + parts 目录"，
@@ -2054,15 +2047,55 @@ public sealed class DownloadEngine : IAsyncDisposable
     public int SweepOrphanParts(TimeSpan? minAge = null)
         => _store.CanSweepOrphanParts ? _segmented.SweepOrphanParts(_store.All(), minAge) : 0;
 
+    private async Task StopAriaTasksForClearAsync(List<DownloadTaskInfo> tasks, CancellationToken ct)
+    {
+        var live = tasks.Where(t => !SegmentedTaskManager.IsSegmentedGid(t.Gid)
+                    && t.State is TaskState.Active or TaskState.Seeding or TaskState.Waiting or TaskState.Paused)
+            .Select(t => t.Gid).ToHashSet();
+        if (live.Count == 0) return;
+
+        foreach (var gid in live)
+        {
+            try { await _client.RemoveAsync(gid, ct).ConfigureAwait(false); }
+            catch (Aria2RpcException ex)
+            {
+                // 任务可能刚好转为 stopped，以后面的实际列表为准。
+                _log($"清空任务列表时移除 {gid} 失败：{ex.Message}");
+            }
+        }
+
+        // remove 回执早于任务停止。整批只查 gid，避免逐条等待或把仍在做种的任务从本地抹掉。
+        var queries = new[]
+        {
+            ("aria2.tellActive", new object?[] { new[] { "gid" } }),
+            ("aria2.tellWaiting", new object?[] { 0, 1000, new[] { "gid" } })
+        };
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (attempt > 0) await Task.Delay(250, ct).ConfigureAwait(false);
+            using var call = await _client.MultiCallBufferedAsync(queries, ct).ConfigureAwait(false);
+            if (call.IsFault(0) || call.IsFault(1)
+                || call.Deserialize<List<Aria2TaskStatus>>(0) is not { } active
+                || call.Deserialize<List<Aria2TaskStatus>>(1) is not { } waiting)
+                throw new InvalidOperationException("无法确认下载引擎已停止任务，已保留本地记录。");
+            if (!active.Concat(waiting).Any(t => live.Contains(t.Gid))) return;
+        }
+        throw new InvalidOperationException("仍有任务未停止，已保留本地记录，请稍后重试。");
+    }
+
+    /// <summary>清空任务列表，返回实际清掉的条数。不删除已下载的文件。</summary>
     public async Task<int> ClearAllAsync(CancellationToken ct = default)
     {
         List<DownloadTaskInfo> tasks;
         try
         {
-            tasks = await GetAllTasksAsync(ct).ConfigureAwait(false);
+            // 不复用 UI 快照，确认期间任务可能刚进入做种状态。
+            tasks = WithHistory(await GetAllTasksLiveAsync(ct).ConfigureAwait(false));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            if (_latestSnapshot.Any(t => t.State == TaskState.Seeding))
+                throw new InvalidOperationException("无法确认做种已停止，已保留本地记录。", ex);
             // 引擎掉线也要能把本地这些行清掉：用户要的结果是"列表空了"
             _log($"清空任务列表时读取列表失败（改为只清本地记录）: {ex.Message}");
             tasks = new List<DownloadTaskInfo>();
@@ -2074,6 +2107,8 @@ public sealed class DownloadEngine : IAsyncDisposable
         foreach (var m in metas) gids.Add(m.Gid);
         foreach (var h in _history.Keys) gids.Add(h);
         if (gids.Count == 0) return 0;
+
+        await StopAriaTasksForClearAsync(tasks, ct).ConfigureAwait(false);
 
         // 墓碑：aria2 会话文件每 10 秒落盘，异常退出后会把已清掉的任务复活。
         // 批量登记（一次落盘）而不是每个任务 Mark 一次——后者在几百个任务时会同步写几百次文件。
@@ -2099,21 +2134,9 @@ public sealed class DownloadEngine : IAsyncDisposable
             _segmented.DeletePartsFor(gid, _store.GetMeta(gid)?.Dir ?? historyDir);
         }
 
-        var ariaGids = gids.Where(g => !SegmentedTaskManager.IsSegmentedGid(g)).ToList();
-        if (ariaGids.Count > 0)
+        if (gids.Any(g => !SegmentedTaskManager.IsSegmentedGid(g)))
         {
-            // 只对还在活动/排队/暂停的任务发 remove；stopped 结果由 purgeDownloadResult 一次清掉。
-            // 原先对每个 gid 都 RemoveAsync 一次，已结束的任务每次都是一次注定失败的多余 RPC。
-            var liveAria = tasks
-                .Where(t => !SegmentedTaskManager.IsSegmentedGid(t.Gid)
-                            && t.State is TaskState.Active or TaskState.Waiting or TaskState.Paused)
-                .Select(t => t.Gid)
-                .ToList();
-            foreach (var gid in liveAria)
-            {
-                try { await _client.RemoveAsync(gid, ct).ConfigureAwait(false); }
-                catch { /* 已经在转移为 stopped 结果：交给下面的 purge */ }
-            }
+            // stopped 结果由 purgeDownloadResult 一次清掉。
             try
             {
                 await WithEngineGuardAsync("清空任务列表", c => _client.PurgeDownloadResultAsync(c), ct)
