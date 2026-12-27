@@ -1405,8 +1405,7 @@ public sealed class DownloadEngine : IAsyncDisposable
     public async Task<List<DownloadTaskInfo>> FindActiveDuplicatesAsync(IEnumerable<string> urls, CancellationToken ct = default)
     {
         var targets = urls.Where(u => !string.IsNullOrWhiteSpace(u))
-            .Select(u => u.Trim())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .ToHashSet(DownloadUrlComparer.Instance);
         if (targets.Count == 0) return new List<DownloadTaskInfo>();
         // 优先复用轮询快照：每次 /api/download 都额外打一轮 RPC 是纯浪费。
         // 窗口取 1.2s（略大于有任务在跑时的轮询间隔 800ms）：既能在下载中稳定命中缓存，

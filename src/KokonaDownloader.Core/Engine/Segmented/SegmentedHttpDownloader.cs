@@ -292,7 +292,7 @@ _log = log;
 
         SegmentedStateFile? state = TryLoadState(statePath);
         if (state is not null && (!File.Exists(LongSafe(part))
-            || !_urls.Contains(state.Url, StringComparer.OrdinalIgnoreCase)
+            || !_urls.Contains(state.Url, DownloadUrlComparer.Instance)
             || state.TotalLength <= 0))
             state = null;
         if (state is not null)
@@ -689,7 +689,7 @@ _log = log;
                     // 把能兑现 Range 的镜像排到最前：分段连接从它开始试，
                     // 不必每条都先撞一遍主地址那份"整份 200"。
                     var reordered = new List<string> { capable };
-                    reordered.AddRange(_urls.Where(u => !string.Equals(u, capable, StringComparison.OrdinalIgnoreCase)));
+                    reordered.AddRange(_urls.Where(u => !DownloadUrlComparer.Instance.Equals(u, capable)));
                     _urls = reordered;
                     _mirror = 0;
                     _log?.Invoke($"[seg] 主地址忽略 Range，分段改走镜像: {capable}");
@@ -1770,7 +1770,7 @@ _log = log;
             bool isHttp = u.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                        || u.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
             if (ftp ? !isFtp : !isHttp) return;                  // 协议必须一致，否则续传语义不同
-            if (!list.Contains(u, StringComparer.OrdinalIgnoreCase)) list.Add(u);
+            if (!list.Contains(u, DownloadUrlComparer.Instance)) list.Add(u);
         }
         Add(opts.Url);
         foreach (var m in opts.Mirrors ?? Array.Empty<string>()) Add(m);
@@ -2053,7 +2053,7 @@ _log = log;
     {
         foreach (string url in _urls)
         {
-            if (string.Equals(url, CurrentUrl, StringComparison.OrdinalIgnoreCase)) continue;
+            if (DownloadUrlComparer.Instance.Equals(url, CurrentUrl)) continue;
             try
             {
                 using var resp = await SendWithRedirectsAsync(opts, url, (0, 0), useRange: true, ct)

@@ -140,7 +140,7 @@ public partial class NewDownloadDialog : ContentDialog
                 {
                     var dupUrls = dups.SelectMany(t => t.Urls)
                         .Where(u => !string.IsNullOrWhiteSpace(u))
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        .ToHashSet(DownloadUrlComparer.Instance);
                     normal = normal.Where(u => !dupUrls.Contains(u)).ToList();
                     ShowDuplicateNotice(
                         $"以下 {dups.Count} 个任务已在下载列表中，无需重复添加：\n{string.Join("\n", dups.Select(FormatTaskLine))}");
