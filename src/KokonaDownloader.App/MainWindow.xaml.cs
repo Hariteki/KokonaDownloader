@@ -1237,12 +1237,14 @@ public partial class MainWindow : Window, IDisposable
             if (all.Count == 0) return;
 
             int active = all.Count(t => t.State is TaskState.Active or TaskState.Waiting);
+            int seeding = all.Count(t => t.State == TaskState.Seeding);
+            var message = $"将移除全部 {all.Count} 条任务记录。";
+            if (active > 0) message += $"将停止 {active} 条下载或排队任务。";
+            if (seeding > 0) message += $"将停止 {seeding} 条正在做种的任务。";
             var result = await ShowDialogAsync(() => new ContentDialog
             {
                 Title = "清除任务列表",
-                Content = active > 0
-                    ? $"将移除全部 {all.Count} 条任务记录（其中 {active} 条正在下载，会被停止）。已下载的文件不会被删除。"
-                    : $"将移除全部 {all.Count} 条任务记录。已下载的文件不会被删除。",
+                Content = message + "已下载的文件不会被删除。",
                 PrimaryButtonText = "清除",
                 CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close,
