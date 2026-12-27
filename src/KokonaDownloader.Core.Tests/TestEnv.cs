@@ -57,6 +57,8 @@ internal static class TestEnv
             public int HeaderDelayMs;
             public int FailProbeStatus;
             public byte[]? IfRangeMismatchContent;
+            public string? RangeETag;
+            public byte[]? RangeContent;
             public int RangeTransientRemaining;
         }
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ExtraBehavior> _behaviors = new();
@@ -112,14 +114,15 @@ internal static class TestEnv
             int failRangeStatus = 0, int stallAfterBytes = 0, bool chunked = false,
             string? forbidUaSubstring = null, int dropFirstAfterBytes = 0,
             int contentRangeStartBias = 0, int failRangeTransientCount = 0, int headerDelayMs = 0,
-            byte[]? ifRangeMismatchContent = null, int failProbeStatus = 0)
+            byte[]? ifRangeMismatchContent = null, int failProbeStatus = 0, string? rangeETag = null,
+            byte[]? rangeContent = null)
         {
             string key = path.TrimStart('/');
             _files[key] = (content, headers ?? new Dictionary<string, string>(),
                 chunkBytes, chunkDelayMs, ignoreRange, failRangeStatus, stallAfterBytes, chunked, forbidUaSubstring,
                 dropFirstAfterBytes);
             if (contentRangeStartBias != 0 || failRangeTransientCount > 0 || headerDelayMs > 0
-                || ifRangeMismatchContent != null || failProbeStatus != 0)
+                || ifRangeMismatchContent != null || failProbeStatus != 0 || rangeETag != null || rangeContent != null)
             {
                 _behaviors[key] = new ExtraBehavior
                 {
@@ -127,6 +130,8 @@ internal static class TestEnv
                     HeaderDelayMs = headerDelayMs,
                     FailProbeStatus = failProbeStatus,
                     IfRangeMismatchContent = ifRangeMismatchContent,
+                    RangeETag = rangeETag,
+                    RangeContent = rangeContent,
                     RangeTransientRemaining = failRangeTransientCount,
                 };
             }
@@ -255,7 +260,7 @@ internal static class TestEnv
 
                     foreach (var kv in entry.Headers)
                         ctx.Response.Headers[kv.Key] = kv.Value;
-                    ctx.Response.Headers["Accept-Ranges"] = "bytes";
+                    ctx.Response.Headers["Accept-Ranges"] ??= "bytes";
 
                     // Range: bytes=start-end（end 可省略）→ 206 + Content-Range；无法解析则按整文件 200 返回
                     var rangeHeader = ctx.Request.Headers["Range"];
@@ -277,6 +282,8 @@ internal static class TestEnv
                         ctx.Response.Close();
                         return;
                     }
+                    if (askedForRange && !isProbe && behavior?.RangeETag is { } tag)
+                        ctx.Response.Headers["ETag"] = tag;
                     if (askedForRange && !isProbe && behavior?.IfRangeMismatchContent is { } mismatch
                         && !string.IsNullOrWhiteSpace(ctx.Request.Headers["If-Range"]))
                     {
@@ -311,8 +318,10 @@ internal static class TestEnv
                         ctx.Response.Abort();
                         return;
                     }
+                    var content = askedForRange && !isProbe && behavior?.RangeContent != null
+                        ? behavior.RangeContent : entry.Content;
                     // chunked 的响应没法给 Content-Range，一并不做区间
-                    var range = (entry.IgnoreRange || entry.Chunked) ? null : TryParseRange(rangeHeader, entry.Content.Length);
+                    var range = (entry.IgnoreRange || entry.Chunked) ? null : TryParseRange(rangeHeader, content.Length);
                     if (askedForRange && entry.FailRangeStatus > 0)
                     {
                         ctx.Response.StatusCode = entry.FailRangeStatus;
@@ -322,16 +331,16 @@ internal static class TestEnv
                         var len = r.End - r.Start + 1;
                         ctx.Response.StatusCode = 206;
                         int bias = (!isProbe && behavior is not null) ? behavior.ContentRangeStartBias : 0;
-                        ctx.Response.Headers["Content-Range"] = $"bytes {r.Start + bias}-{r.End}/{entry.Content.Length}";
+                        ctx.Response.Headers["Content-Range"] = $"bytes {r.Start + bias}-{r.End}/{content.Length}";
                         ctx.Response.ContentLength64 = len;
-                        await WriteBodyAsync(ctx, entry.Content, r.Start, len, entry.ChunkBytes, entry.ChunkDelayMs, entry.StallAfterBytes);
+                        await WriteBodyAsync(ctx, content, r.Start, len, entry.ChunkBytes, entry.ChunkDelayMs, entry.StallAfterBytes);
                     }
                     else
                     {
                         ctx.Response.StatusCode = 200;
                         if (entry.Chunked) ctx.Response.SendChunked = true;
-                        else ctx.Response.ContentLength64 = entry.Content.Length;
-                        await WriteBodyAsync(ctx, entry.Content, 0, entry.Content.Length, entry.ChunkBytes, entry.ChunkDelayMs, entry.StallAfterBytes);
+                        else ctx.Response.ContentLength64 = content.Length;
+                        await WriteBodyAsync(ctx, content, 0, content.Length, entry.ChunkBytes, entry.ChunkDelayMs, entry.StallAfterBytes);
                     }
                 }
                 else

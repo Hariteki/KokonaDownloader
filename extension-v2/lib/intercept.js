@@ -15,6 +15,7 @@ import { baseUrl } from './logic.js';
 import { saveSettings } from './settings.js';
 
 const CACHE_KEY = 'interceptCache';
+// 待同步的是用户选择，需要跨浏览器重启保留。只有短期缓存放在 storage.session。
 const PENDING_KEY = 'pendingIntercept';
 const TTL_OK = 60 * 1000;      // 客户端可达：60 秒内复用
 const TTL_OFFLINE = 15 * 1000; // 客户端不可达：15 秒内不要反复重试
@@ -53,7 +54,7 @@ export async function peekInterceptCache() {
 
 export async function getPendingIntercept() {
   try {
-    const obj = await chrome.storage.session.get(PENDING_KEY);
+    const obj = await chrome.storage.local.get(PENDING_KEY);
     const p = obj && obj[PENDING_KEY];
     return typeof p === 'boolean' ? p : null;
   } catch {
@@ -62,11 +63,11 @@ export async function getPendingIntercept() {
 }
 
 export async function setPendingIntercept(value) {
-  try { await chrome.storage.session.set({ [PENDING_KEY]: value }); } catch { /* 忽略 */ }
+  await chrome.storage.local.set({ [PENDING_KEY]: value });
 }
 
 export async function clearPendingIntercept() {
-  try { await chrome.storage.session.remove(PENDING_KEY); } catch { /* 忽略 */ }
+  await chrome.storage.local.remove(PENDING_KEY);
 }
 
 /**

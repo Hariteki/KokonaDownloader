@@ -499,11 +499,15 @@ public sealed class Aria2MultiCall : IDisposable
         => index >= 0 && index < _results.Count && _results[index].ValueKind == JsonValueKind.Object
            && _results[index].TryGetProperty("faultCode", out _);
 
+    /// <summary>只有真正的列表才能用于判断活动任务是否已经停止。</summary>
+    internal bool HasList(int index)
+        => index >= 0 && index < _results.Count && _results[index].ValueKind == JsonValueKind.Array;
+
     /// <summary>把第 index 个子调用结果反序列化为列表；结果不是数组（例如 aria2 的 fault 结构）时返回空列表。</summary>
     public List<T> DeserializeList<T>(int index)
     {
         var list = new List<T>();
-        if (index < 0 || index >= _results.Count || _results[index].ValueKind != JsonValueKind.Array) return list;
+        if (!HasList(index)) return list;
         foreach (var item in _results[index].EnumerateArray())
         {
             if (item.ValueKind == JsonValueKind.Null) continue;

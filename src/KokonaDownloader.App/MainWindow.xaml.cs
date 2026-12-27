@@ -186,10 +186,11 @@ public partial class MainWindow : Window, IDisposable
             App.Host.Api.DuplicateTaskNoticeRequested += OnApiDuplicateNotice;
         }
 
-        // 单实例：监听"显示窗口"命名事件（第二个实例启动时触发）
+        // 主窗口隐藏到托盘后仍需响应每一次启动，监听随窗口 Dispose 注销。
         _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\KokonaDownloader_ShowWindow");
         _showEventWait = ThreadPool.RegisterWaitForSingleObject(
-            _showEvent, (_, _) => DispatcherQueue.TryEnqueue(App.ShowMainWindow), null, -1, true);
+            _showEvent, (_, _) => DispatcherQueue.TryEnqueue(App.ShowMainWindow),
+            null, Timeout.Infinite, executeOnlyOnce: false);
 
         // 窗口/任务栏图标：titlebar-tray 造型（下载箭头），与托盘视觉一致
         try { AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "icons", "tray.ico")); }
@@ -1236,12 +1237,14 @@ public partial class MainWindow : Window, IDisposable
             if (all.Count == 0) return;
 
             int active = all.Count(t => t.State is TaskState.Active or TaskState.Waiting);
+            int seeding = all.Count(t => t.State == TaskState.Seeding);
+            var message = $"将移除全部 {all.Count} 条任务记录。";
+            if (active > 0) message += $"将停止 {active} 条下载或排队任务。";
+            if (seeding > 0) message += $"将停止 {seeding} 条正在做种的任务。";
             var result = await ShowDialogAsync(() => new ContentDialog
             {
                 Title = "清除任务列表",
-                Content = active > 0
-                    ? $"将移除全部 {all.Count} 条任务记录（其中 {active} 条正在下载，会被停止）。已下载的文件不会被删除。"
-                    : $"将移除全部 {all.Count} 条任务记录。已下载的文件不会被删除。",
+                Content = message + "已下载的文件不会被删除。",
                 PrimaryButtonText = "清除",
                 CloseButtonText = "取消",
                 DefaultButton = ContentDialogButton.Close,

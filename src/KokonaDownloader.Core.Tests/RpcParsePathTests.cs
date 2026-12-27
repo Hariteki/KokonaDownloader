@@ -24,6 +24,7 @@ public class RpcParsePathTests
         public int Port { get; }
         public int StatusCode = 200;
         public string Body = "{}";
+        public Func<string, string>? Respond;
         public int RequestCount;
         public readonly List<string> RequestBodies = new();
 
@@ -48,7 +49,7 @@ public class RpcParsePathTests
                         var body = await new StreamReader(ctx.Request.InputStream).ReadToEndAsync();
                         lock (RequestBodies) RequestBodies.Add(body);
                         Interlocked.Increment(ref RequestCount);
-                        var bytes = Encoding.UTF8.GetBytes(Body);
+                        var bytes = Encoding.UTF8.GetBytes(Respond?.Invoke(body) ?? Body);
                         ctx.Response.StatusCode = StatusCode;
                         ctx.Response.ContentType = "application/json";
                         ctx.Response.ContentLength64 = bytes.Length;
@@ -115,6 +116,108 @@ public class RpcParsePathTests
     {
         var server = new FakeRpc();
         return (server, new Aria2RpcClient("127.0.0.1", server.Port, "s3cret"));
+    }
+
+    [Fact]
+    public async Task 配额更新失败后恢复旧值仍要重新下发()
+    {
+        using var server = new FakeRpc();
+        const string ok = """{"jsonrpc":"2.0","id":"1","result":"OK"}""";
+        server.Body = ok;
+        string work = TestEnv.NewWorkDir();
+        try
+        {
+            await using var engine = new DownloadEngine(new EngineConfig
+            {
+                WorkDir = work, DefaultDownloadDir = work, SegmentedPartsDir = Path.Combine(work, "parts"),
+                RpcPort = server.Port, Aria2Path = "unused"
+            }, new TaskStore(Path.Combine(work, "tasks.json")));
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            Assert.Equal(1, server.RequestCount);
+
+            // 上次更新未收到有效回执，不能断定引擎仍按旧值运行。
+            server.Body = """{"jsonrpc":"2.0","id":"2","error":{"code":1,"message":"busy"}}""";
+            await Assert.ThrowsAsync<Aria2RpcException>(() => engine.SetGlobalSpeedLimitAsync(2048));
+            server.Body = ok;
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            Assert.Equal(3, server.RequestCount);
+        }
+        finally { Directory.Delete(work, true); }
+    }
+
+    [Theory]
+    [InlineData("delayed")]
+    [InlineData("rejected")]
+    [InlineData("still-active")]
+    [InlineData("verify-fault")]
+    public async Task 清空列表确认做种已停止后才清除记录(string outcome)
+    {
+        const string gid = "123456789abcdef0";
+        using var server = new FakeRpc();
+        int checksAfterRemove = -1;
+        server.Respond = body =>
+        {
+            string method = JsonNode.Parse(body)!["method"]!.GetValue<string>();
+            if (method == "aria2.remove")
+            {
+                Interlocked.Exchange(ref checksAfterRemove, 0);
+                if (outcome == "rejected")
+                    return """{"jsonrpc":"2.0","id":"1","error":{"code":1,"message":"busy"}}""";
+            }
+            if (method == "system.multicall")
+            {
+                if (outcome == "verify-fault" && Interlocked.CompareExchange(ref checksAfterRemove, 1, 0) == 0)
+                    return """{"jsonrpc":"2.0","id":"1","result":[{"faultCode":1,"faultString":"busy"},[[]]]}""";
+                // remove 的回执可能先于实际停止。成功用例也必须等到第二次查询。
+                var active = new JsonArray();
+                if (Volatile.Read(ref checksAfterRemove) < 0 || outcome != "delayed"
+                    || Interlocked.Increment(ref checksAfterRemove) == 1)
+                {
+                    var task = TaskObj(gid, "active", 100, 100);
+                    task["seeder"] = "true";
+                    active.Add(task);
+                }
+                return MultiCallBody(active, new(), new(), new());
+            }
+            return method == "aria2.getGlobalStat"
+                ? """{"jsonrpc":"2.0","id":"1","result":{}}"""
+                : """{"jsonrpc":"2.0","id":"1","result":"OK"}""";
+        };
+
+        string work = TestEnv.NewWorkDir();
+        try
+        {
+            var store = new TaskStore(Path.Combine(work, "tasks.json"));
+            store.AddMeta(gid, new TaskMeta { Gid = gid, TaskNumber = 1, IsBt = true });
+            await using var engine = new DownloadEngine(new EngineConfig
+            {
+                WorkDir = work, DefaultDownloadDir = work, SegmentedPartsDir = Path.Combine(work, "parts"),
+                RpcPort = server.Port, Aria2Path = "unused"
+            }, store);
+            Assert.Equal(TaskState.Seeding, Assert.Single(await engine.GetAllTasksAsync()).State);
+            if (outcome == "delayed")
+            {
+                Assert.Equal(1, await engine.ClearAllAsync());
+                Assert.Empty(await engine.GetAllTasksAsync());
+                Assert.Null(store.GetMeta(gid));
+                int remove = server.RequestBodies.FindIndex(b => b.Contains("aria2.remove"));
+                int purge = server.RequestBodies.FindIndex(b => b.Contains("aria2.purgeDownloadResult"));
+                Assert.True(purge > remove);
+                Assert.Equal(2, server.RequestBodies.Skip(remove + 1).Take(purge - remove - 1)
+                    .Count(b => b.Contains("system.multicall")));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => engine.ClearAllAsync());
+                Assert.NotNull(store.GetMeta(gid));
+                Assert.Equal(TaskState.Seeding, Assert.Single(await engine.GetAllTasksAsync()).State);
+                Assert.False(File.Exists(Path.Combine(work, "tombstones.json")));
+                Assert.DoesNotContain(server.RequestBodies, b => b.Contains("aria2.purgeDownloadResult"));
+            }
+            Assert.Single(server.RequestBodies.Where(b => b.Contains("aria2.remove") && b.Contains(gid)));
+        }
+        finally { Directory.Delete(work, true); }
     }
 
     [Fact]
@@ -221,6 +324,9 @@ public class RpcParsePathTests
             });
 
             Assert.Empty(call.DeserializeList<Aria2TaskStatus>(0)); // 不抛异常，按空列表处理
+            Assert.False(call.HasList(0));
+            Assert.True(call.HasList(1));
+            Assert.False(call.HasList(7));
             Assert.True(call.IsFault(0));                            // 且可被识别为 aria2 的 fault 结构
             Assert.False(call.HasResult(7));                         // 越界子调用：没有返回值
             Assert.Single(call.DeserializeList<Aria2TaskStatus>(1));

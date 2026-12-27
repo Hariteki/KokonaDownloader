@@ -31,6 +31,8 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
         public long TaskLimit;
         /// <summary>本轮启动/继续已经拿到资格（防止并发 Resume 各起一个 runner 抢同一个 .kdpart）。</summary>
         public bool Starting;
+        // 仅调度器让位时设置，手动暂停不得自动恢复。
+        public bool RequeueAfterCancel;
         /// <summary>任务已被删除：旧引用不得再启动，等待中的 Resume 也要放弃。</summary>
         public bool Removed;
         /// <summary>暂停代次：Resume 等待旧 runner 期间用户又点了暂停，就放弃这次继续。</summary>
@@ -109,7 +111,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     {
         long global = Interlocked.Read(ref _globalLimit);
         int active = Math.Max(1, _tasks.Values.Count(t => t.State == SegmentedTaskState.Active));
-        long share = global > 0 ? global / active : 0;
+        long share = global > 0 ? Math.Max(1, global / active) : 0;
         return e.TaskLimit > 0
             ? (share > 0 ? Math.Min(e.TaskLimit, share) : e.TaskLimit)
             : share;
@@ -201,6 +203,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     {
         if (entry.Removed || _disposing) return;
 
+        StartedCallback?.Invoke(entry.Gid);
         entry.Cts?.Dispose();
         entry.Cts = new CancellationTokenSource();
         var runCts = entry.Cts;
@@ -242,6 +245,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
 
         entry.Runner = Task.Run(async () =>
         {
+            bool cancelled = false;
             try
             {
                 var final = await downloader.DownloadAsync(opts, p =>
@@ -279,14 +283,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
             }
             catch (OperationCanceledException)
             {
-                // 只有本次运行仍是当前运行（Cts 未被新一代 Start 替换）且任务未被删除时才回写 Paused：
-                // 旧 runner 的取消收尾不能覆盖后代次已经落定的状态。
-                if (ReferenceEquals(entry.Cts, runCts) && !entry.Removed)
-                {
-                    SyncInfoFromEntry(entry);
-                    entry.State = SegmentedTaskState.Paused;
-                    entry.Info.State = TaskState.Paused;
-                }
+                cancelled = true;
             }
             catch (Exception ex)
             {
@@ -305,6 +302,22 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                 entry.Speed = 0;
                 entry.Connections = 0;
                 try { await downloader.DisposeAsync().ConfigureAwait(false); } catch { }
+                // 旧文件句柄释放后才能重新入队。用户的暂停、删除和后续启动优先。
+                if (cancelled)
+                {
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(entry.Cts, runCts) && !entry.Removed)
+                        {
+                            SyncInfoFromEntry(entry);
+                            bool queue = entry.RequeueAfterCancel && !_disposing;
+                            entry.RequeueAfterCancel = false;
+                            entry.State = queue ? SegmentedTaskState.Waiting : SegmentedTaskState.Paused;
+                            entry.Info.State = queue ? TaskState.Waiting : TaskState.Paused;
+                            if (queue) _pending.Enqueue(entry.Gid);
+                        }
+                    }
+                }
                 PumpQueue();      // 让出名额给排队任务
                 ApplyFairShare(); // 活动数变了，全局额度要重新平分
             }
@@ -319,6 +332,12 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     /// 不再依赖轮询线程事后发现。回调异常只记日志，不影响 runner 收尾与槽位释放。
     /// </summary>
     internal Action<DownloadTaskInfo>? TerminalCallback { get; set; }
+    internal Action<string>? StartedCallback { get; set; }
+
+    internal bool AwaitingFirstStart(string gid)
+    {
+        lock (_gate) return _tasks.TryGetValue(gid, out var e) && e.Runner == null;
+    }
 
     private void NotifyTerminal(Entry entry)
     {
@@ -343,6 +362,33 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     }
 
     private int ActiveCount() => _tasks.Values.Count(t => t.State == SegmentedTaskState.Active);
+
+    /// <summary>按 aria2 实际占用调节分段队列。最后一个名额也可让出，释放时自动补位。</summary>
+    internal DownloadBudget ApplySharedBudget(int slots, long rate, int ariaActive)
+    {
+        lock (_gate)
+        {
+            if (!_disposing)
+            {
+                _maxConcurrent = Math.Max(0, slots - ariaActive);
+                if (ActiveCount() > _maxConcurrent)
+                {
+                    foreach (var e in _tasks.Values.Where(e => e.State == SegmentedTaskState.Active)
+                                 .OrderBy(e => e.Info.TaskNumber).Skip(_maxConcurrent))
+                    {
+                        if (e.RequeueAfterCancel) continue;
+                        e.RequeueAfterCancel = true;
+                        e.Cts?.Cancel();
+                    }
+                }
+                PumpQueue();
+            }
+            var budget = DownloadBudget.Split(slots, rate, ActiveCount(), ariaActive);
+            if (budget.SegmentRate != Interlocked.Read(ref _globalLimit))
+                SetGlobalLimit(budget.SegmentRate);
+            return budget;
+        }
+    }
 
     /// <summary>并发上限热更新；放宽时立刻补位。</summary>
     public void SetMaxConcurrent(int value)
@@ -417,6 +463,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
         {
             if (!_tasks.TryGetValue(gid, out var e)) return;
             e.PauseVersion++;
+            e.RequeueAfterCancel = false;
             if (e.State == SegmentedTaskState.Waiting)
             {
                 // 队列里的任务也要真的转成暂停：PumpQueue 只看 State，不改就会"暂停了又自己跑"
@@ -451,6 +498,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
             {
                 // 递增代次：正在等待旧 runner 退出的 Resume 会因此放弃启动
                 e.PauseVersion++;
+                e.RequeueAfterCancel = false;
                 if (e.State == SegmentedTaskState.Waiting)
                 {
                     e.State = SegmentedTaskState.Paused;
@@ -480,6 +528,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
         {
             gids = _tasks.Values
                 .Where(e => e.State == SegmentedTaskState.Paused && !e.Starting && !e.Removed)
+                .OrderBy(e => e.Info.TaskNumber)
                 .Select(e => e.Gid)
                 .ToList();
         }
@@ -760,7 +809,9 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                     }
                 }
             }
-            if (!File.Exists(part)) continue;
+            bool hasPart = File.Exists(part);
+            if (!hasPart && (terminal || !m.AwaitingFirstStart || m.Urls.FirstOrDefault() is not { Length: > 0 } url
+                             || !Handles(url))) continue;
             if (terminal)
             {
                 // 清除终态标记：恢复后的任务重新成为"未完成"，避免与历史行重复或下次启动又被当成失败记录
@@ -770,7 +821,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                 m.ErrorMessage = null;
             }
 
-            var st = SegmentedHttpDownloader.TryLoadState(part + ".state.json");
+            var st = hasPart ? SegmentedHttpDownloader.TryLoadState(part + ".state.json") : null;
             long total = st?.TotalLength ?? 0;
             long completed = st is null
                 ? 0
@@ -807,7 +858,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                 State = TaskState.Paused,
                 AddedAt = m.AddedAt,
                 IsBt = false,
-                Split = _defaultConnections,
+                Split = m.SegmentConnections > 0 ? m.SegmentConnections : _defaultConnections,
                 TotalLength = total,
                 CompletedLength = completed,
                 SpeedLimit = Math.Max(0, m.SpeedLimit),
@@ -851,6 +902,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
             foreach (var e in _tasks.Values)
             {
                 e.PauseVersion++;
+                e.RequeueAfterCancel = false;
                 if (e.State == SegmentedTaskState.Waiting)
                 {
                     e.State = SegmentedTaskState.Paused;

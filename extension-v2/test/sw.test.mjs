@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { makeChrome } from './fake-chrome.mjs';
+import { pendingDownloads, setDownloadAction } from '../lib/settings.js';
 import { __resetForceAttachmentCache } from '../lib/dnr.js';
 import { FORCE_ATTACHMENT_EXTENSIONS, FORCE_ATTACHMENT_RULE_IDS, describeForceAttachment } from '../lib/force-attachment.js';
 
@@ -63,6 +64,7 @@ async function startStub(opts = {}) {
       if (req.url === '/api/settings') {
         if (req.method === 'POST') {
           patchCalls += 1;
+          if (opts.rejectPatch) return send(503, { ok: false });
           try { intercept = JSON.parse(body || '{}').interceptBrowserDownloads === true; } catch { }
           return send(200, { ok: true });
         }
@@ -214,23 +216,44 @@ test('并发重复项只转发一次', async () => {
   }
 });
 
-test('SW 重启后仍能挡住同一链接的重复转发', async () => {
+test('SW 重启只忽略相同 ID 的回放，同 URL 新下载仍交由客户端判重', async () => {
   const stub = await startStub();
-  const chrome1 = bootChrome(stub);
-  await bootWorker(chrome1);
-  const keep = fileUrl(stub, 'keep.zip');
-  chrome1.downloads.onCreated.__fire(makeDownloadItem({ id: 11, url: keep }));
-  assert.equal(await waitFor(() => stub.downloads().length === 1), true);
-  await wait(100);
+  const url = fileUrl(stub, 'keep.zip');
+  try {
+    const first = bootChrome(stub);
+    await bootWorker(first);
+    first.downloads.onCreated.__fire(makeDownloadItem({ id: 11, url }));
+    assert.equal(await waitFor(() => first.__callsOf('downloads.erase').length === 1), true);
 
-  // 用同一份 storage.session 模拟 SW 被回收后重新拉起
-  const chrome2 = bootChrome(stub, { session: chrome1.storage.session.data });
-  await bootWorker(chrome2);
-  chrome2.downloads.onCreated.__fire(makeDownloadItem({ id: 12, url: keep }));
-  await wait(300);
-  assert.equal(stub.downloads().length, 1, '重启后重复转发了');
-  assert.equal(chrome2.__callsOf('downloads.cancel').length, 1, '重复项应被静默取消');
-  await stub.close();
+    const restarted = bootChrome(stub, { session: first.storage.session.data });
+    await bootWorker(restarted);
+    restarted.downloads.onCreated.__fire(makeDownloadItem({ id: 11, url }));
+    restarted.downloads.onCreated.__fire(makeDownloadItem({ id: 12, url }));
+    assert.equal(await waitFor(() => restarted.__callsOf('downloads.erase').length === 1), true);
+    assert.equal(stub.downloads().length, 2);
+    assert.deepEqual(restarted.__callsOf('downloads.pause').map((c) => c.args[0]), [12]);
+    assert.deepEqual(restarted.__callsOf('downloads.cancel').map((c) => c.args[0]), [12]);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('成功接管后客户端退出，重试同 URL 时保留浏览器下载', async () => {
+  const stub = await startStub();
+  const url = fileUrl(stub, 'again.zip');
+  const chrome = bootChrome(stub);
+  try {
+    await bootWorker(chrome);
+    chrome.downloads.onCreated.__fire(makeDownloadItem({ id: 21, url }));
+    assert.equal(await waitFor(() => chrome.__callsOf('downloads.erase').length === 1), true);
+  } finally {
+    await stub.close();
+  }
+  chrome.__reset();
+  chrome.downloads.onCreated.__fire(makeDownloadItem({ id: 22, url }));
+  assert.equal(await waitFor(() => chrome.__callsOf('downloads.resume').length === 1), true);
+  assert.equal(chrome.__callsOf('downloads.cancel').length, 0);
+  assert.equal(chrome.__callsOf('downloads.erase').length, 0);
 });
 
 test('历史回放不接管（已完成 / 早于会话起点）', async () => {
@@ -451,7 +474,7 @@ test('「不接管」只放行一次：同链接的新下载仍会被接管', as
     chrome.contextMenus.onClicked.__fire({ menuItemId: 'kokona-browser', linkUrl: url }, { url: 'https://example.com/p' });
     assert.equal(await waitFor(() => chrome.__callsOf('downloads.download').length === 1), true);
 
-    chrome.downloads.onCreated.__fire(makeDownloadItem({ id: 82, url }));
+    chrome.downloads.onCreated.__fire(makeDownloadItem({ id: 82, url, byExtensionId: chrome.runtime.id }));
     await wait(400);
     assert.equal(stub.downloads().length, 0, '放行项被转发了');
 
@@ -748,36 +771,37 @@ test('一键开启接管（在线）：写客户端，之后下载被接管', as
   }
 });
 
-test('一键关闭接管（离线）：回退本地并记 pending，客户端上线后追平', async () => {
-  // 先离线：端口 1 几乎肯定没人监听
-  const chrome = bootChrome({ port: 1 }, {
-    local: { settings: { host: '127.0.0.1', port: 1, secret: 's3cret', autoCapture: true } },
-  });
+test('离线开关跨浏览器重启保留，客户端写回成功后才移除', async () => {
+  const chrome = bootChrome({ port: 1 });
   await bootWorker(chrome);
+  const result = await sendToggle(chrome, false);
+  assert.equal(result.source, 'local');
+  assert.equal(chrome.storage.local.data.settings.autoCapture, false);
+  assert.equal(chrome.storage.local.data.pendingIntercept, false);
 
-  const r = await sendToggle(chrome, false);
-  assert.equal(r.ok, true);
-  assert.equal(r.source, 'local', '离线时应回退本地设置');
+  // 模拟浏览器重启，仅保留 storage.local。客户端上线后第一次拒绝写入。
+  const opts = { intercept: true, rejectPatch: true };
+  const stub = await startStub(opts);
+  try {
+    const local = structuredClone(chrome.storage.local.data);
+    local.settings.port = stub.port;
+    const restarted = bootChrome(stub, { local });
+    await bootWorker(restarted);
+    await Promise.all(restarted.runtime.onStartup.__fire());
+    assert.equal(stub.currentIntercept(), true);
+    assert.equal(restarted.storage.local.data.pendingIntercept, false);
+    assert.equal(stub.patchCalls(), 1);
 
-  // 本地 autoCapture 被改成 false，且记了 pending
-  const local = await chrome.storage.local.get('settings');
-  assert.equal(local.settings.autoCapture, false, '离线时本地 autoCapture 没被关掉');
-  assert.equal(chrome.storage.session.data['pendingIntercept'], false, '没有记 pending（上线后无法追平）');
-
-  // 上线：同一个 chrome（同一份 storage.session）让客户端可达，触发一次 get-status 即追平
-  const stub = await startStub({ intercept: true });
-  chrome.storage.local.data.settings.port = stub.port;
-  chrome.storage.local.data.settings.host = '127.0.0.1';
-  chrome.storage.local.data.settings.secret = 's3cret';
-
-  const status = await new Promise((resolve) => {
-    chrome.runtime.onMessage.__fire({ type: 'get-status' }, {}, resolve);
-  });
-  assert.equal(status.ok, true);
-  assert.equal(stub.currentIntercept(), false, '上线后 pending 没有追平到客户端');
-  assert.equal(chrome.storage.session.data['pendingIntercept'], undefined, '追平后 pending 应被清除');
-
-  await stub.close();
+    opts.rejectPatch = false;
+    const status = await ask(restarted, { type: 'get-status' });
+    assert.equal(status.intercept.enabled, false);
+    assert.equal(stub.currentIntercept(), false);
+    assert.equal(restarted.storage.local.data.pendingIntercept, undefined);
+    await ask(restarted, { type: 'get-status' });
+    assert.equal(stub.patchCalls(), 2, '已经同步的选择不应反复覆盖客户端');
+  } finally {
+    await stub.close();
+  }
 });
 
 /* ---------------- 自动配对（本机消息宿主） ---------------- */
@@ -1033,6 +1057,166 @@ test('EXT-M2：SW 重启时恢复上次被扩展暂停的浏览器下载', async
     assert.equal(await waitFor(() => chrome.__callsOf('downloads.resume').some((c) => c.args[0] === 55), 1500),
       true, 'SW 重启后没有恢复被暂停的下载');
     assert.equal(chrome.storage.session.data.pausedByCapture, undefined, '恢复后应清理暂停记录');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('右键手动发送离线时不声称已经改用浏览器', async () => {
+  const stub = await startStub();
+  const chrome = bootChrome(stub);
+  await stub.close();
+  await bootWorker(chrome);
+  chrome.contextMenus.onClicked.__fire({ menuItemId: 'kokona-download', linkUrl: fileUrl(stub, 'manual.bin') }, {});
+  assert.equal(await waitFor(() => chrome.__callsOf('notifications.create').length > 0), true);
+  const note = chrome.__callsOf('notifications.create')[0].args[0];
+  assert.match(note.title, /未运行/);
+  assert.doesNotMatch(note.message, /浏览器/);
+  assert.equal(chrome.__callsOf('downloads.download').length, 0);
+  assert.equal(chrome.__callsOf('downloads.resume').length, 0);
+});
+
+test('右键浏览器下载发起失败不会放行下一次同链接下载', async () => {
+  const stub = await startStub();
+  const chrome = bootChrome(stub);
+  try {
+    chrome.downloads.download = async () => { throw new Error('download failed'); };
+    await bootWorker(chrome);
+    const url = fileUrl(stub, 'retry.bin');
+    chrome.contextMenus.onClicked.__fire({ menuItemId: 'kokona-browser', linkUrl: url }, {});
+    assert.equal(await waitFor(() => chrome.__callsOf('notifications.create').length === 1), true);
+    chrome.downloads.onCreated.__fire(makeDownloadItem({ id: 84, url }));
+    assert.equal(await waitFor(() => stub.downloads().length === 1), true);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('子域显示所继承的父域规则，恢复时仅删除已经展示的规则', async () => {
+  __resetForceAttachmentCache();
+  const stub = await startStub();
+  const chrome = bootChromeWithForce(stub);
+  try {
+    await bootWorker(chrome);
+    const root = 'https://www.example.com/';
+    const url = 'https://cdn.example.com/download';
+    const update = (url, bypassed, ruleSite) =>
+      ask(chrome, { type: 'set-site-bypass', url, bypassed, ruleSite });
+    await update(url, true);
+    await update(root, true);
+    const localRule = await ask(chrome, { type: 'get-site-state', url });
+    assert.equal(localRule.ruleSite, 'cdn.example.com');
+    const inherited = await update(url, false, localRule.ruleSite);
+    assert.equal(inherited.site, 'cdn.example.com');
+    assert.equal(inherited.ruleSite, 'example.com');
+    assert.equal(inherited.bypassed, true);
+    const stale = await update(url, false, localRule.ruleSite);
+    assert.equal(stale.code, 'rule-changed');
+    assert.equal(stale.ruleSite, 'example.com');
+    const rules = chrome.__dnrRules();
+    assert.equal(rules.length, FORCE_ATTACHMENT_EXTENSIONS.length);
+    assert.ok(rules.every((r) => r.condition.excludedRequestDomains?.includes('example.com')));
+    const current = await ask(chrome, { type: 'get-site-state', url });
+    assert.equal(current.ruleSite, 'example.com');
+    const restored = await update(url, false, current.ruleSite);
+    assert.equal(restored.bypassed, false);
+    assert.equal((await ask(chrome, { type: 'get-site-state', url: root })).bypassed, false);
+    assert.ok(chrome.__dnrRules().every((r) => !r.condition.excludedRequestDomains));
+  } finally {
+    await stub.close();
+  }
+});
+
+test('客户端接单后查询或取消失败，唤醒时只重试取消，不重新转发或恢复', async () => {
+  const stub = await startStub();
+  try {
+    const first = bootChrome(stub);
+    const search = first.downloads.search;
+    let checks = 0;
+    first.downloads.search = async (q) => {
+      if (q.id === 31 && ++checks === 2) throw new Error('search failed');
+      return search(q);
+    };
+    first.downloads.cancel = async () => { throw new Error('cancel failed'); };
+    await bootWorker(first);
+    const items = [31, 32].map((id) => makeDownloadItem({ id, url: fileUrl(stub, id + '.zip') }));
+    for (const item of items) first.downloads.onCreated.__fire(item);
+    assert.equal(await waitFor(() => first.__callsOf('notifications.create').length === 2), true);
+    assert.equal(stub.downloads().length, 2);
+    assert.equal(first.__callsOf('downloads.erase').length, 0);
+    assert.equal(first.__callsOf('downloads.resume').length, 0);
+    assert.deepEqual(await pendingDownloads(), { 31: 'cancel', 32: 'cancel' });
+
+    const next = bootChrome(stub, { session: first.storage.session.data });
+    next.downloads.search = async ({ id }) => [{ id, state: 'in_progress', paused: true }];
+    await bootWorker(next);
+    for (const item of items) next.downloads.onCreated.__fire(item);
+    assert.equal(await waitFor(() => next.__callsOf('downloads.erase').length === 2), true);
+    await wait(100);
+    assert.deepEqual(await pendingDownloads(), {});
+    assert.deepEqual(next.__callsOf('downloads.cancel').map((c) => c.args[0]), [31, 32]);
+    assert.deepEqual(next.__callsOf('downloads.erase').map((c) => c.args[0]), [
+      { id: 31, state: 'interrupted' }, { id: 32, state: 'interrupted' },
+    ]);
+    assert.equal(next.__callsOf('downloads.pause').length, 0);
+    assert.equal(next.__callsOf('downloads.resume').length, 0);
+    assert.equal(stub.downloads().length, 2);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('并发登记和收尾保留其他下载，唤醒不再取消已完成或用户已恢复的下载', async () => {
+  const first = makeChrome();
+  await bootWorker(first);
+  const ids = [101, 102, 103, 104];
+  const claims = await Promise.all([...ids, 104].map((id) => setDownloadAction(id, 'resume')));
+  assert.deepEqual(claims, [true, true, true, true, false]);
+  assert.deepEqual(Object.keys(await pendingDownloads()), ids.map(String));
+  await Promise.all([
+    setDownloadAction(101, 'cancel'), setDownloadAction(102, null), setDownloadAction(103, 'cancel'),
+  ]);
+  assert.deepEqual(await pendingDownloads(), { 101: 'cancel', 103: 'cancel', 104: 'resume' });
+
+  const next = makeChrome({ session: first.storage.session.data });
+  next.downloads.search = async ({ id }) => [{
+    id, state: id === 101 ? 'complete' : 'in_progress', paused: id === 104,
+  }];
+  await bootWorker(next);
+  assert.equal(await waitFor(() => next.__callsOf('downloads.resume').length === 1), true);
+  assert.deepEqual(next.__callsOf('downloads.resume')[0].args, [104]);
+  assert.equal(next.__callsOf('downloads.cancel').length, 0);
+  assert.equal(next.__callsOf('downloads.erase').length, 0);
+  assert.deepEqual(await pendingDownloads(), {});
+});
+
+test('同一链接并发转发失败时保留所有原生下载', async () => {
+  const stub = await startStub({ mode: 'server-error' });
+  try {
+    const chrome = bootChrome(stub);
+    await bootWorker(chrome);
+    for (const id of [51, 52]) {
+      chrome.downloads.onCreated.__fire(makeDownloadItem({ id, url: fileUrl(stub, 'same.zip') }));
+    }
+    assert.equal(await waitFor(() => chrome.__callsOf('downloads.resume').length === 2), true);
+    assert.equal(stub.downloads().length, 1);
+    assert.equal(chrome.__callsOf('downloads.cancel').length, 0);
+    assert.equal(chrome.__callsOf('downloads.erase').length, 0);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('并发下载不同地址各自等待客户端接单', async () => {
+  const stub = await startStub({ downloadDelayMs: 60 });
+  const chrome = bootChrome(stub);
+  try {
+    await bootWorker(chrome);
+    for (const [id, name] of [[61, 'Aa.zip'], [62, 'B@.zip']]) {
+      chrome.downloads.onCreated.__fire(makeDownloadItem({ id, url: fileUrl(stub, name) }));
+    }
+    assert.equal(await waitFor(() => chrome.__callsOf('downloads.cancel').length === 2), true);
+    assert.equal(stub.downloads().length, 2);
   } finally {
     await stub.close();
   }

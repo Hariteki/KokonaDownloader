@@ -146,6 +146,10 @@ public sealed class DownloadEngine : IAsyncDisposable
     private int _defaultConnections;
     /// <summary>运行期生效的最大并发任务数（changeGlobalOption 热更新，见 SetMaxConcurrentDownloadsAsync）。</summary>
     private int _maxConcurrentDownloads;
+    private long _globalSpeedLimit;
+    private int _ariaActive;
+    private readonly SemaphoreSlim _budgetGate = new(1, 1);
+    private (DateTime Started, int Slots, long Rate)? _appliedAriaBudget;
 
     public event EventHandler<EngineEventArgs>? EngineEvent;
     public bool IsRunning => _process.IsRunning;
@@ -162,6 +166,10 @@ public sealed class DownloadEngine : IAsyncDisposable
         // 墓碑文件与会话文件同目录：启动 aria2 前用它过滤会话中已删除的条目
         _tombstones = new TombstoneStore(Path.Combine(config.WorkDir, "tombstones.json"));
         _store.Log = _log;
+        if (_store.RecoveryWriteBlocked)
+            _log("[store] 无法备份损坏的恢复文件，已暂停任务表写入和断点清理，请检查 tasks.json 和 tasks.json.recovery。");
+        else if (_store.LoadIncomplete)
+            _log("[store] 任务表读取不完整，已保留原文件并暂停清理断点。新记录保存在 tasks.json.recovery，修复任务表后会合并。");
         _tombstones.Log = _log;
         _torrentMeta = new TorrentMetadataTracker(config.WorkDir, _log);
         _process = new Aria2Process(config, _tombstones, _log);
@@ -176,6 +184,7 @@ public sealed class DownloadEngine : IAsyncDisposable
             config.MaxConcurrentDownloads, config.SegmentedPartsDir ?? AppPaths.PartsDir, config.Http2Enabled);
         // 分段任务完成/失败时由 runner 直接回调写终态元数据，不再依赖轮询事后发现（DATA-M8）
         _segmented.TerminalCallback = PersistSegmentedTerminal;
+        _segmented.StartedCallback = _store.MarkSegmentStarted;
         // 启动时就把持久化的全局限速同步给分段引擎：aria2 由 EngineConfig/启动参数拿到，
         // 但 SegmentedTaskManager 的 _globalLimit 默认是 0；AppHost 又只会在设置"发生变化"时热更新，
         // 于是重启后已保存的全局限速对分段引擎任务不生效（实测设了 1 MB/s 仍跑满速）。
@@ -184,7 +193,8 @@ public sealed class DownloadEngine : IAsyncDisposable
         _lastTaskNumber = _store.All().Select(m => m.TaskNumber).DefaultIfEmpty(0).Max();
         _defaultDir = config.DefaultDownloadDir;
         _defaultConnections = config.DefaultConnections;
-        _maxConcurrentDownloads = config.MaxConcurrentDownloads;
+        _maxConcurrentDownloads = Math.Max(1, config.MaxConcurrentDownloads);
+        _globalSpeedLimit = Math.Max(0, config.GlobalSpeedLimit);
         // 本地历史：aria2 不会把已完成任务带回列表（见 _history 注释），启动时直接从元数据恢复
         foreach (var m in _store.Finished())
             if (HistoryRow(m) is { } row) _history[row.Gid] = row;
@@ -355,17 +365,42 @@ public sealed class DownloadEngine : IAsyncDisposable
         InvalidateSnapshot();
     }
 
+    // 热更新和轮询只从这里下发配额，防止旧 RPC 覆盖较新的设置。
+    private async Task UpdateBudgetAsync(CancellationToken ct, int? slots = null, long? rate = null,
+        int? ariaActive = null, bool processExited = false)
+    {
+        await _budgetGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (slots.HasValue) _maxConcurrentDownloads = slots.Value;
+            if (rate.HasValue) _globalSpeedLimit = Math.Max(0, rate.Value);
+            if (ariaActive.HasValue) _ariaActive = ariaActive.Value;
+            var budget = _segmented.ApplySharedBudget(_maxConcurrentDownloads, _globalSpeedLimit, _ariaActive);
+            if (processExited)
+            {
+                _appliedAriaBudget = null;
+                return;
+            }
+
+            var next = (ProcessStartedAt, budget.AriaSlots, budget.AriaRate);
+            if (_appliedAriaBudget == next) return;
+            // RPC 可能在引擎已更新后丢失响应。只有收到回执时才能重新缓存配额。
+            _appliedAriaBudget = null;
+            await _client.ChangeGlobalOptionAsync(new Dictionary<string, string>
+            {
+                ["max-concurrent-downloads"] = budget.AriaSlots.ToString(),
+                ["max-overall-download-limit"] = budget.AriaRate.ToString()
+            }, ct).ConfigureAwait(false);
+            _appliedAriaBudget = next;
+        }
+        finally { _budgetGate.Release(); }
+    }
+
     /// <summary>热更新最大并发任务数（aria2 支持经 RPC 改这项，无需重启）。</summary>
     public async Task SetMaxConcurrentDownloadsAsync(int value, CancellationToken ct = default)
     {
         if (value <= 0) return;
-        // aria2 只管它自己的任务；分段引擎有独立队列，必须同步下发，否则"最大同时下载数"对它无效。
-        // 先更新分段引擎：aria2 RPC 失败时至少保证分段引擎队列已按新值生效。
-        _segmented.SetMaxConcurrent(value);
-        if (value == _maxConcurrentDownloads) return;
-        await _client.ChangeGlobalOptionAsync(
-            new Dictionary<string, string> { ["max-concurrent-downloads"] = value.ToString() }, ct).ConfigureAwait(false);
-        _maxConcurrentDownloads = value;
+        await UpdateBudgetAsync(ct, slots: value).ConfigureAwait(false);
         _log($"最大并发任务数已热更新为 {value}");
     }
 
@@ -957,7 +992,11 @@ public sealed class DownloadEngine : IAsyncDisposable
             // 轮询循环兼任看门狗：发现子进程不在了就自愈重启，本轮跳过。
             if (!_process.IsRunning)
             {
-                try { await RestartEngineIfNeededAsync("轮询看门狗检测到 aria2 子进程已退出", ct).ConfigureAwait(false); }
+                try
+                {
+                    await UpdateBudgetAsync(ct, ariaActive: 0, processExited: true).ConfigureAwait(false);
+                    await RestartEngineIfNeededAsync("轮询看门狗检测到 aria2 子进程已退出", ct).ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex) { _log($"引擎看门狗重启失败: {ex.Message}"); }
             }
@@ -1068,6 +1107,18 @@ public sealed class DownloadEngine : IAsyncDisposable
                 }
 
                 var tasks = raws.Where(r => !metaGids.Contains(r.Gid)).Select(ToTaskInfo).ToList();
+
+                // 做种不再下载，暂停和等待也不占用下载名额。只在成功读取实时列表后更新。
+                try
+                {
+                    if (call.HasList(0) && genAtRead == Volatile.Read(ref _snapshotGeneration))
+                        await UpdateBudgetAsync(ct, ariaActive: tasks.Count(t => t.State == TaskState.Active))
+                            .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _log($"更新下载配额失败，下一轮重试: {ex.Message}");
+                }
 
                 // ── 收敛点：分段引擎任务在此并入同一个集合 ──
                 // 之后的状态迁移 / _lastStates / PruneStaleMetasOnce / WithHistory / 快照发布
@@ -1400,8 +1451,7 @@ public sealed class DownloadEngine : IAsyncDisposable
     public async Task<List<DownloadTaskInfo>> FindActiveDuplicatesAsync(IEnumerable<string> urls, CancellationToken ct = default)
     {
         var targets = urls.Where(u => !string.IsNullOrWhiteSpace(u))
-            .Select(u => u.Trim())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .ToHashSet(DownloadUrlComparer.Instance);
         if (targets.Count == 0) return new List<DownloadTaskInfo>();
         // 优先复用轮询快照：每次 /api/download 都额外打一轮 RPC 是纯浪费。
         // 窗口取 1.2s（略大于有任务在跑时的轮询间隔 800ms）：既能在下载中稳定命中缓存，
@@ -1559,10 +1609,13 @@ public sealed class DownloadEngine : IAsyncDisposable
             // 与 aria2 路径对齐：登记新建标记（进度浮窗靠它）、撤销墓碑、落元数据（重启/历史靠它）
             _newTaskGids[segGid] = 0;
             _tombstones.Unmark(req.Urls, req.Directory ?? _defaultDir);
+            bool queued = _segmented.AwaitingFirstStart(segGid);
             _store.AddMeta(segGid, new TaskMeta
             {
                 Gid = segGid,
                 TaskNumber = segNumber,
+                AwaitingFirstStart = queued,
+                SegmentConnections = segTask.Split,
                 Name = segTask.Name,
                 Urls = new List<string>(req.Urls),
                 Referer = req.Referer,
@@ -1573,6 +1626,9 @@ public sealed class DownloadEngine : IAsyncDisposable
                 IsBt = false,
                 Dir = segTask.Dir,
             });
+
+            // 队列可能在检查后、AddMeta 前补位，补清启动标记。
+            if (queued && !_segmented.AwaitingFirstStart(segGid)) _store.MarkSegmentStarted(segGid);
 
             // 极速完成竞态：runner 可能在上面的 AddMeta 之前就已结束，此时终态回调因查不到元数据而跳过；
             // 元数据登记完成后补写一次（若回调已在 AddMeta 后写过，重复写是幂等的）。
@@ -2025,13 +2081,6 @@ public sealed class DownloadEngine : IAsyncDisposable
     }
 
     /// <summary>
-    /// 清空任务列表：移除全部任务与本地记录，**不删除已下载的文件**。
-    /// 返回实际清掉的条数。
-    ///
-    /// 与逐个 RemoveAsync 的区别：这里不做"每个任务等 250ms×N 次清理结果"的重试，
-    /// 而是"活动的先移除、stopped 结果一次 purge"，否则几十个任务会把界面卡住十几秒。
-    /// </summary>
-    /// <summary>
     /// 清理"任务已不存在、断点还留在盘上"的孤儿文件（旧版本删除下载中任务时会漏，一个任务漏几十 MB）。
     ///
     /// **只能由 AppHost 在启动时调用**：清理依据是"本引擎的 store + parts 目录"，
@@ -2041,17 +2090,57 @@ public sealed class DownloadEngine : IAsyncDisposable
     /// 默认只清 24 小时以前的：万一元数据因为崩溃没写下去，当天的断点还能留给用户续传。
     /// </summary>
     public int SweepOrphanParts(TimeSpan? minAge = null)
-        => _segmented.SweepOrphanParts(_store.All(), minAge);
+        => _store.CanSweepOrphanParts ? _segmented.SweepOrphanParts(_store.All(), minAge) : 0;
 
+    private async Task StopAriaTasksForClearAsync(List<DownloadTaskInfo> tasks, CancellationToken ct)
+    {
+        var live = tasks.Where(t => !SegmentedTaskManager.IsSegmentedGid(t.Gid)
+                    && t.State is TaskState.Active or TaskState.Seeding or TaskState.Waiting or TaskState.Paused)
+            .Select(t => t.Gid).ToHashSet();
+        if (live.Count == 0) return;
+
+        foreach (var gid in live)
+        {
+            try { await _client.RemoveAsync(gid, ct).ConfigureAwait(false); }
+            catch (Aria2RpcException ex)
+            {
+                // 任务可能刚好转为 stopped，以后面的实际列表为准。
+                _log($"清空任务列表时移除 {gid} 失败：{ex.Message}");
+            }
+        }
+
+        // remove 回执早于任务停止。整批只查 gid，避免逐条等待或把仍在做种的任务从本地抹掉。
+        var queries = new[]
+        {
+            ("aria2.tellActive", new object?[] { new[] { "gid" } }),
+            ("aria2.tellWaiting", new object?[] { 0, 1000, new[] { "gid" } })
+        };
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            if (attempt > 0) await Task.Delay(250, ct).ConfigureAwait(false);
+            using var call = await _client.MultiCallBufferedAsync(queries, ct).ConfigureAwait(false);
+            if (call.IsFault(0) || call.IsFault(1)
+                || call.Deserialize<List<Aria2TaskStatus>>(0) is not { } active
+                || call.Deserialize<List<Aria2TaskStatus>>(1) is not { } waiting)
+                throw new InvalidOperationException("无法确认下载引擎已停止任务，已保留本地记录。");
+            if (!active.Concat(waiting).Any(t => live.Contains(t.Gid))) return;
+        }
+        throw new InvalidOperationException("仍有任务未停止，已保留本地记录，请稍后重试。");
+    }
+
+    /// <summary>清空任务列表，返回实际清掉的条数。不删除已下载的文件。</summary>
     public async Task<int> ClearAllAsync(CancellationToken ct = default)
     {
         List<DownloadTaskInfo> tasks;
         try
         {
-            tasks = await GetAllTasksAsync(ct).ConfigureAwait(false);
+            // 不复用 UI 快照，确认期间任务可能刚进入做种状态。
+            tasks = WithHistory(await GetAllTasksLiveAsync(ct).ConfigureAwait(false));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
+            if (_latestSnapshot.Any(t => t.State == TaskState.Seeding))
+                throw new InvalidOperationException("无法确认做种已停止，已保留本地记录。", ex);
             // 引擎掉线也要能把本地这些行清掉：用户要的结果是"列表空了"
             _log($"清空任务列表时读取列表失败（改为只清本地记录）: {ex.Message}");
             tasks = new List<DownloadTaskInfo>();
@@ -2063,6 +2152,8 @@ public sealed class DownloadEngine : IAsyncDisposable
         foreach (var m in metas) gids.Add(m.Gid);
         foreach (var h in _history.Keys) gids.Add(h);
         if (gids.Count == 0) return 0;
+
+        await StopAriaTasksForClearAsync(tasks, ct).ConfigureAwait(false);
 
         // 墓碑：aria2 会话文件每 10 秒落盘，异常退出后会把已清掉的任务复活。
         // 批量登记（一次落盘）而不是每个任务 Mark 一次——后者在几百个任务时会同步写几百次文件。
@@ -2088,21 +2179,9 @@ public sealed class DownloadEngine : IAsyncDisposable
             _segmented.DeletePartsFor(gid, _store.GetMeta(gid)?.Dir ?? historyDir);
         }
 
-        var ariaGids = gids.Where(g => !SegmentedTaskManager.IsSegmentedGid(g)).ToList();
-        if (ariaGids.Count > 0)
+        if (gids.Any(g => !SegmentedTaskManager.IsSegmentedGid(g)))
         {
-            // 只对还在活动/排队/暂停的任务发 remove；stopped 结果由 purgeDownloadResult 一次清掉。
-            // 原先对每个 gid 都 RemoveAsync 一次，已结束的任务每次都是一次注定失败的多余 RPC。
-            var liveAria = tasks
-                .Where(t => !SegmentedTaskManager.IsSegmentedGid(t.Gid)
-                            && t.State is TaskState.Active or TaskState.Waiting or TaskState.Paused)
-                .Select(t => t.Gid)
-                .ToList();
-            foreach (var gid in liveAria)
-            {
-                try { await _client.RemoveAsync(gid, ct).ConfigureAwait(false); }
-                catch { /* 已经在转移为 stopped 结果：交给下面的 purge */ }
-            }
+            // stopped 结果由 purgeDownloadResult 一次清掉。
             try
             {
                 await WithEngineGuardAsync("清空任务列表", c => _client.PurgeDownloadResultAsync(c), ct)
@@ -2323,11 +2402,9 @@ public sealed class DownloadEngine : IAsyncDisposable
 
     public async Task SetGlobalSpeedLimitAsync(long bytesPerSec, CancellationToken ct = default)
     {
-        // 先同步分段引擎（按活动数平分全局额度）：aria2 RPC 失败时分段任务仍按新限速运行
-        _segmented.SetGlobalLimit(bytesPerSec);
         try
         {
-            await _client.SetGlobalSpeedLimitAsync(bytesPerSec, ct).ConfigureAwait(false);
+            await UpdateBudgetAsync(ct, rate: bytesPerSec).ConfigureAwait(false);
         }
         finally
         {
@@ -2395,6 +2472,7 @@ public sealed class DownloadEngine : IAsyncDisposable
         try { _pollCts?.Dispose(); } catch { }
         _pollCts = null;
         try { _pollWake.Dispose(); } catch { }
+        _budgetGate.Dispose();
         _client.Dispose();
         _process.Dispose();
         _engineRestartLock.Dispose();
