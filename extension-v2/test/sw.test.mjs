@@ -1037,3 +1037,17 @@ test('EXT-M2：SW 重启时恢复上次被扩展暂停的浏览器下载', async
     await stub.close();
   }
 });
+
+test('右键手动发送离线时不声称已经改用浏览器', async () => {
+  const stub = await startStub();
+  const chrome = bootChrome(stub);
+  await stub.close();
+  await bootWorker(chrome);
+  chrome.contextMenus.onClicked.__fire({ menuItemId: 'kokona-download', linkUrl: fileUrl(stub, 'manual.bin') }, {});
+  assert.equal(await waitFor(() => chrome.__callsOf('notifications.create').length > 0), true);
+  const note = chrome.__callsOf('notifications.create')[0].args[0];
+  assert.match(note.title, /未运行/);
+  assert.doesNotMatch(note.message, /浏览器/);
+  assert.equal(chrome.__callsOf('downloads.download').length, 0);
+  assert.equal(chrome.__callsOf('downloads.resume').length, 0);
+});
