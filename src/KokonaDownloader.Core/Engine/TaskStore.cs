@@ -73,39 +73,72 @@ public sealed class TaskStore
         Load();
     }
 
+    // 只有完整读取的任务表才可用于判断断点是否无主。首次启动也不清理来历不明的旧文件。
+    internal bool CanSweepOrphanParts { get; private set; }
+    internal bool LoadIncomplete { get; private set; }
+    private bool _mergeRecovery;
+    internal bool RecoveryWriteBlocked { get; private set; }
+    private string RecoveryPath => _filePath + ".recovery";
+
+    private static (List<TaskMeta> Rows, bool Missing, bool Damaged) ReadRows(string path)
+    {
+        var rows = new List<TaskMeta>();
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return (rows, false, true);
+            bool damaged = false;
+            foreach (var element in doc.RootElement.EnumerateArray())
+            {
+                try
+                {
+                    var row = element.Deserialize<TaskMeta>();
+                    if (row == null || string.IsNullOrWhiteSpace(row.Gid)) damaged = true;
+                    else rows.Add(row);
+                }
+                catch (JsonException) { damaged = true; }
+            }
+            return (rows, false, damaged);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return (rows, true, false);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        {
+            return (rows, false, true);
+        }
+    }
+
     private void Load()
     {
-        if (!File.Exists(_filePath)) return;
-        List<TaskMeta>? list = null;
-        bool recoveredFromBackup = false;
-        try { list = JsonSerializer.Deserialize<List<TaskMeta>>(File.ReadAllText(_filePath)); }
-        catch { list = null; }
-        if (list == null)
+        var primary = ReadRows(_filePath);
+        var recovery = ReadRows(RecoveryPath);
+        LoadIncomplete = primary.Damaged || recovery.Damaged;
+        CanSweepOrphanParts = !LoadIncomplete && !primary.Missing;
+        var list = primary.Rows;
+        if (primary.Damaged)
         {
-            // 主文件损坏：先另存损坏文件（避免后续保存覆盖后无法追查），再尝试 .bak 恢复
-            var corruptBackup = AtomicFile.BackupCorrupt(_filePath);
-            var bak = AtomicFile.ReadBackup(_filePath);
-            if (bak != null)
+            // 保留原件。隔离期间的完整快照包含用户的新增和删除，不能每次启动都从旧表补回删除项。
+            if (!recovery.Missing && !recovery.Damaged)
+                list = recovery.Rows;
+            else
             {
-                try { list = JsonSerializer.Deserialize<List<TaskMeta>>(bak); } catch { list = null; }
-                if (list != null) recoveredFromBackup = true;
+                if (recovery.Missing) AtomicFile.BackupCorrupt(_filePath);
+                var backup = ReadRows(_filePath + ".bak");
+                list = recovery.Rows.Concat(list).Concat(backup.Rows).DistinctBy(m => m.Gid).ToList();
             }
-            if (list == null)
-            {
-                Log?.Invoke($"[store] tasks.json 损坏，已另存损坏文件（{corruptBackup ?? "备份失败"}），从空记录重新开始");
-                return;
-            }
-            Log?.Invoke($"[store] tasks.json 损坏，已从 .bak 恢复（损坏文件另存为 {corruptBackup ?? "备份失败"}）");
         }
-        bool cleaned = recoveredFromBackup;
+        else if (!recovery.Missing)
+        {
+            // 主表修好后合并期间新增的任务，成功落盘后才移除恢复文件。
+            list = list.Concat(recovery.Rows).DistinctBy(m => m.Gid).ToList();
+            _mergeRecovery = !recovery.Damaged;
+        }
+        RecoveryWriteBlocked = recovery.Damaged && AtomicFile.BackupCorrupt(RecoveryPath) == null;
+        bool cleaned = _mergeRecovery;
         foreach (var m in list)
         {
-            // 数组里的 null 元素或缺失 Gid 的坏记录跳过：不能因为一条坏数据让整份元数据丢失
-            if (m == null || string.IsNullOrWhiteSpace(m.Gid))
-            {
-                cleaned = true;
-                continue;
-            }
             m.Urls ??= new List<string>();
             // 旧 metadata 的 Headers 数组可能含 null/空白项：读头时会 NRE，加载时顺手剔除
             if (m.Headers != null)
@@ -239,6 +272,7 @@ public sealed class TaskStore
 
     public void SaveNow()
     {
+        if (RecoveryWriteBlocked) return;
         lock (_writeLock)
         {
             try
@@ -246,7 +280,17 @@ public sealed class TaskStore
                 var dir = Path.GetDirectoryName(_filePath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var json = JsonSerializer.Serialize(_metas.Values.OrderBy(m => m.AddedAt).ToList(), Opts);
-                AtomicFile.WriteAllText(_filePath, json);
+                if (LoadIncomplete)
+                    AtomicFile.WriteAllText(RecoveryPath, json, keepBackup: false);
+                else
+                {
+                    AtomicFile.WriteAllText(_filePath, json);
+                    if (_mergeRecovery)
+                    {
+                        File.Delete(RecoveryPath);
+                        _mergeRecovery = false;
+                    }
+                }
             }
             catch (Exception ex)
             {

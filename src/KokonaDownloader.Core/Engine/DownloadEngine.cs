@@ -162,6 +162,10 @@ public sealed class DownloadEngine : IAsyncDisposable
         // 墓碑文件与会话文件同目录：启动 aria2 前用它过滤会话中已删除的条目
         _tombstones = new TombstoneStore(Path.Combine(config.WorkDir, "tombstones.json"));
         _store.Log = _log;
+        if (_store.RecoveryWriteBlocked)
+            _log("[store] 无法备份损坏的恢复文件，已暂停任务表写入和断点清理，请检查 tasks.json 和 tasks.json.recovery。");
+        else if (_store.LoadIncomplete)
+            _log("[store] 任务表读取不完整，已保留原文件并暂停清理断点。新记录保存在 tasks.json.recovery，修复任务表后会合并。");
         _tombstones.Log = _log;
         _torrentMeta = new TorrentMetadataTracker(config.WorkDir, _log);
         _process = new Aria2Process(config, _tombstones, _log);
@@ -2041,7 +2045,7 @@ public sealed class DownloadEngine : IAsyncDisposable
     /// 默认只清 24 小时以前的：万一元数据因为崩溃没写下去，当天的断点还能留给用户续传。
     /// </summary>
     public int SweepOrphanParts(TimeSpan? minAge = null)
-        => _segmented.SweepOrphanParts(_store.All(), minAge);
+        => _store.CanSweepOrphanParts ? _segmented.SweepOrphanParts(_store.All(), minAge) : 0;
 
     public async Task<int> ClearAllAsync(CancellationToken ct = default)
     {
