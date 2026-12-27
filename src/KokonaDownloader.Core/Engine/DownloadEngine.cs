@@ -146,6 +146,10 @@ public sealed class DownloadEngine : IAsyncDisposable
     private int _defaultConnections;
     /// <summary>运行期生效的最大并发任务数（changeGlobalOption 热更新，见 SetMaxConcurrentDownloadsAsync）。</summary>
     private int _maxConcurrentDownloads;
+    private long _globalSpeedLimit;
+    private int _ariaActive;
+    private readonly SemaphoreSlim _budgetGate = new(1, 1);
+    private (DateTime Started, int Slots, long Rate)? _appliedAriaBudget;
 
     public event EventHandler<EngineEventArgs>? EngineEvent;
     public bool IsRunning => _process.IsRunning;
@@ -189,7 +193,8 @@ public sealed class DownloadEngine : IAsyncDisposable
         _lastTaskNumber = _store.All().Select(m => m.TaskNumber).DefaultIfEmpty(0).Max();
         _defaultDir = config.DefaultDownloadDir;
         _defaultConnections = config.DefaultConnections;
-        _maxConcurrentDownloads = config.MaxConcurrentDownloads;
+        _maxConcurrentDownloads = Math.Max(1, config.MaxConcurrentDownloads);
+        _globalSpeedLimit = Math.Max(0, config.GlobalSpeedLimit);
         // 本地历史：aria2 不会把已完成任务带回列表（见 _history 注释），启动时直接从元数据恢复
         foreach (var m in _store.Finished())
             if (HistoryRow(m) is { } row) _history[row.Gid] = row;
@@ -360,17 +365,40 @@ public sealed class DownloadEngine : IAsyncDisposable
         InvalidateSnapshot();
     }
 
+    // 热更新和轮询只从这里下发配额，防止旧 RPC 覆盖较新的设置。
+    private async Task UpdateBudgetAsync(CancellationToken ct, int? slots = null, long? rate = null,
+        int? ariaActive = null, bool processExited = false)
+    {
+        await _budgetGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (slots.HasValue) _maxConcurrentDownloads = slots.Value;
+            if (rate.HasValue) _globalSpeedLimit = Math.Max(0, rate.Value);
+            if (ariaActive.HasValue) _ariaActive = ariaActive.Value;
+            var budget = _segmented.ApplySharedBudget(_maxConcurrentDownloads, _globalSpeedLimit, _ariaActive);
+            if (processExited)
+            {
+                _appliedAriaBudget = null;
+                return;
+            }
+
+            var next = (ProcessStartedAt, budget.AriaSlots, budget.AriaRate);
+            if (_appliedAriaBudget == next) return;
+            await _client.ChangeGlobalOptionAsync(new Dictionary<string, string>
+            {
+                ["max-concurrent-downloads"] = budget.AriaSlots.ToString(),
+                ["max-overall-download-limit"] = budget.AriaRate.ToString()
+            }, ct).ConfigureAwait(false);
+            _appliedAriaBudget = next;
+        }
+        finally { _budgetGate.Release(); }
+    }
+
     /// <summary>热更新最大并发任务数（aria2 支持经 RPC 改这项，无需重启）。</summary>
     public async Task SetMaxConcurrentDownloadsAsync(int value, CancellationToken ct = default)
     {
         if (value <= 0) return;
-        // aria2 只管它自己的任务；分段引擎有独立队列，必须同步下发，否则"最大同时下载数"对它无效。
-        // 先更新分段引擎：aria2 RPC 失败时至少保证分段引擎队列已按新值生效。
-        _segmented.SetMaxConcurrent(value);
-        if (value == _maxConcurrentDownloads) return;
-        await _client.ChangeGlobalOptionAsync(
-            new Dictionary<string, string> { ["max-concurrent-downloads"] = value.ToString() }, ct).ConfigureAwait(false);
-        _maxConcurrentDownloads = value;
+        await UpdateBudgetAsync(ct, slots: value).ConfigureAwait(false);
         _log($"最大并发任务数已热更新为 {value}");
     }
 
@@ -962,7 +990,11 @@ public sealed class DownloadEngine : IAsyncDisposable
             // 轮询循环兼任看门狗：发现子进程不在了就自愈重启，本轮跳过。
             if (!_process.IsRunning)
             {
-                try { await RestartEngineIfNeededAsync("轮询看门狗检测到 aria2 子进程已退出", ct).ConfigureAwait(false); }
+                try
+                {
+                    await UpdateBudgetAsync(ct, ariaActive: 0, processExited: true).ConfigureAwait(false);
+                    await RestartEngineIfNeededAsync("轮询看门狗检测到 aria2 子进程已退出", ct).ConfigureAwait(false);
+                }
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex) { _log($"引擎看门狗重启失败: {ex.Message}"); }
             }
@@ -1073,6 +1105,18 @@ public sealed class DownloadEngine : IAsyncDisposable
                 }
 
                 var tasks = raws.Where(r => !metaGids.Contains(r.Gid)).Select(ToTaskInfo).ToList();
+
+                // 做种不再下载，暂停和等待也不占用下载名额。只在成功读取实时列表后更新。
+                try
+                {
+                    if (call.HasList(0) && genAtRead == Volatile.Read(ref _snapshotGeneration))
+                        await UpdateBudgetAsync(ct, ariaActive: tasks.Count(t => t.State == TaskState.Active))
+                            .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _log($"更新下载配额失败，下一轮重试: {ex.Message}");
+                }
 
                 // ── 收敛点：分段引擎任务在此并入同一个集合 ──
                 // 之后的状态迁移 / _lastStates / PruneStaleMetasOnce / WithHistory / 快照发布
@@ -2356,11 +2400,9 @@ public sealed class DownloadEngine : IAsyncDisposable
 
     public async Task SetGlobalSpeedLimitAsync(long bytesPerSec, CancellationToken ct = default)
     {
-        // 先同步分段引擎（按活动数平分全局额度）：aria2 RPC 失败时分段任务仍按新限速运行
-        _segmented.SetGlobalLimit(bytesPerSec);
         try
         {
-            await _client.SetGlobalSpeedLimitAsync(bytesPerSec, ct).ConfigureAwait(false);
+            await UpdateBudgetAsync(ct, rate: bytesPerSec).ConfigureAwait(false);
         }
         finally
         {
@@ -2428,6 +2470,7 @@ public sealed class DownloadEngine : IAsyncDisposable
         try { _pollCts?.Dispose(); } catch { }
         _pollCts = null;
         try { _pollWake.Dispose(); } catch { }
+        _budgetGate.Dispose();
         _client.Dispose();
         _process.Dispose();
         _engineRestartLock.Dispose();

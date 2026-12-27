@@ -296,6 +296,9 @@ public class RpcParsePathTests
             });
 
             Assert.Empty(call.DeserializeList<Aria2TaskStatus>(0)); // 不抛异常，按空列表处理
+            Assert.False(call.HasList(0));
+            Assert.True(call.HasList(1));
+            Assert.False(call.HasList(7));
             Assert.True(call.IsFault(0));                            // 且可被识别为 aria2 的 fault 结构
             Assert.False(call.HasResult(7));                         // 越界子调用：没有返回值
             Assert.Single(call.DeserializeList<Aria2TaskStatus>(1));
