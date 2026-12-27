@@ -35,6 +35,46 @@ public sealed class SegmentedRemoteChangeTests
         try { await running; } catch (OperationCanceledException) { }
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, false)]
+    public async Task RetryAfterDisconnect_ChecksVersionEvenWithoutAdvertisedRanges(
+        bool fullResponse, bool changed, bool hasTag = true)
+    {
+        var work = TestEnv.NewWorkDir();
+        using var server = new TestEnv.FileServer();
+        var data = Payload(65536, 9);
+        var headers = new Dictionary<string, string> { ["Accept-Ranges"] = "none" };
+        if (hasTag) headers["ETag"] = "\"v1\"";
+        server.AddFile("v.bin", data, headers, ignoreRange: fullResponse, dropFirstAfterBytes: 16384,
+            rangeETag: !hasTag ? null : changed ? "\"v2\"" : "\"v1\"",
+            rangeContent: changed ? Payload(data.Length, 10) : data);
+        var opts = Options(server, work, Path.Combine(work, "parts"), "seg-retry");
+        try
+        {
+            await using var d = new SegmentedHttpDownloader();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var result = d.DownloadAsync(opts, null, cts.Token);
+            if (changed)
+            {
+                var error = await Assert.ThrowsAsync<IOException>(() => result);
+                Assert.Contains("远端文件已变化", error.Message);
+                Assert.False(File.Exists(Path.Combine(work, "v.bin")));
+            }
+            else
+            {
+                Assert.Equal(SegmentedTaskState.Completed, (await result).State);
+                Assert.Equal(data, await File.ReadAllBytesAsync(Path.Combine(work, "v.bin")));
+            }
+            Assert.True(server.RangeRequestCount > 0);
+        }
+        finally { Directory.Delete(work, true); }
+    }
+
     [Fact]
     public async Task SameLengthDifferentEtag_RestartsInsteadOfSplicing()
     {

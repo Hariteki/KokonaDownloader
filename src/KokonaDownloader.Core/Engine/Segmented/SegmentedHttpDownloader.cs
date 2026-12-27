@@ -334,7 +334,7 @@ _log = log;
         // FileOptions.Asynchronous：让 RandomAccess.WriteAsync 走真正的重叠 I/O。
         // 默认的同步句柄会把每次写排到线程池线程上；周期刷盘 FlushFileBuffers 阻塞时，
         // 所有写 worker 会占满线程池线程，连本地 API 都跟着无响应（实测 16 连接时 /api/tasks 卡 2.3 秒）。
-        _handle = File.OpenHandle(part, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, FileOptions.Asynchronous);
+        _handle = File.OpenHandle(part, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
 
         // 下载期间每 2 秒把脏页刷一次，把写回成本摊到整个下载过程里。
         //
@@ -1096,6 +1096,16 @@ _log = log;
                         using var resp = await SendWithRedirectsAsync(opts, url, (start, endExclusive - 1),
                             useRange: true, ct, sendIfRange: true).ConfigureAwait(false);
 
+                        // 首连接断流后即使不支持分段，也要防止按旧偏移拼入另一版正文。
+                        if (resp.StatusCode is HttpStatusCode.OK or HttpStatusCode.PartialContent
+                            && IsRemoteChangedResponse(resp))
+                        {
+                            if (!lastUrl) break;
+                            AbortWithFatal(new IOException(
+                                "远端文件已变化（响应版本或总长度不符），已停止以避免新旧内容混杂；请重试以重新下载最新内容"));
+                            return;
+                        }
+
                         if (resp.StatusCode == HttpStatusCode.PartialContent)
                         {
                             // 206 必须兑现请求的区间：错位 / 整包 206 / 多版本混杂都会静默写坏文件
@@ -1137,13 +1147,6 @@ _log = log;
 
                         if (resp.StatusCode == HttpStatusCode.OK)
                         {
-                            if (_ranges && IsRemoteChangedResponse(resp))
-                            {
-                                // 发了 If-Range 仍回 200 且校验器已变：远端内容换了，不能把新内容拼进旧分段
-                                AbortWithFatal(new IOException(
-                                    "远端文件已变化（If-Range 校验未通过），已停止以避免新旧内容混杂；请重试以重新下载最新内容"));
-                                return;
-                            }
                             if (!lastUrl)
                             {
                                 _log?.Invoke($"[seg] {url} 返回 200 而非 206，换下一个地址");
@@ -1152,7 +1155,11 @@ _log = log;
                             _ranges = false;
                             // 服务器支持 Range 是运气，不支持也不该下不完：读整份、丢掉前缀、从本段起点写
                             await using var body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                            await SkipAsync(body, start, ct).ConfigureAwait(false);
+                            if (!await CheckPrefixAsync(body, start, ct).ConfigureAwait(false))
+                            {
+                                AbortWithFatal(new IOException("远端文件已变化（已下载的前缀不符），请重新下载"));
+                                return;
+                            }
                             await PumpAsync(body, segId, progress, ct).ConfigureAwait(false);
                             return;
                         }
@@ -1206,11 +1213,14 @@ _log = log;
             Interlocked.Increment(ref _consecutiveFailures);
     }
 
-    /// <summary>丢弃流开头的 n 字节（服务器忽略 Range、回整份内容时用来对齐到分段起点）。</summary>
-    private async Task SkipAsync(Stream stream, long n, CancellationToken ct)
+    /// <summary>整份响应回退到续传位置。单段没有版本依据时，逐字节核对将沿用的旧前缀。</summary>
+    private async Task<bool> CheckPrefixAsync(Stream stream, long n, CancellationToken ct)
     {
-        if (n <= 0) return;
+        if (n <= 0) return true;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        // 多段下载的前缀可能有尚未写入的空洞，不能当成已有数据比较。
+        var saved = _ifRangeValidator == null && _chunks.SegmentCount == 1
+            ? ArrayPool<byte>.Shared.Rent(buffer.Length) : null;
         try
         {
             long left = n;
@@ -1219,13 +1229,30 @@ _log = log;
                 int want = (int)Math.Min(buffer.Length, left);
                 int read = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
                 if (read <= 0) throw new IOException("响应体短于分段起点，无法对齐");
+                if (saved != null)
+                {
+                    int offset = 0;
+                    while (offset < read)
+                    {
+                        int count = await RandomAccess.ReadAsync(_handle!, saved.AsMemory(offset, read - offset),
+                            n - left + offset, ct).ConfigureAwait(false);
+                        if (count == 0) return false;
+                        offset += count;
+                    }
+                    if (!buffer.AsSpan(0, read).SequenceEqual(saved.AsSpan(0, read))) return false;
+                }
                 // 丢弃阶段也在收数据：刷新活性时间并受限速约束，否则大文件前缀会被看门狗误判卡死
                 Volatile.Write(ref _lastActivityTicks, Stopwatch.GetTimestamp());
                 await _limiter.ThrottleAsync(read, ct).ConfigureAwait(false);
                 left -= read;
             }
+            return true;
         }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            if (saved != null) ArrayPool<byte>.Shared.Return(saved);
+        }
     }
 
     /// <summary>
@@ -1892,21 +1919,27 @@ _log = log;
         return true;
     }
 
-    /// <summary>发了 If-Range 的 Range 请求却收到 200 时，判断是否因为远端校验器已变化。</summary>
     /// <summary>HTTP 版本决策：null（未显式开启 HTTP/2）一律走 1.1，只有显式 Version20 才尝试 h2。</summary>
     internal static Version ResolveRequestVersion(SegmentedDownloadOptions opts)
         => opts.RequestVersion ?? HttpVersion.Version11;
 
     private bool IsRemoteChangedResponse(HttpResponseMessage resp)
     {
-        if (string.IsNullOrWhiteSpace(_ifRangeValidator)) return false;
-        string? newEtag = resp.Headers.ETag?.ToString();
-        string? newLastModified = resp.Content.Headers.LastModified?.ToString("R");
-        bool validatorIsEtag = _ifRangeValidator.StartsWith("\"", StringComparison.Ordinal)
-                               || _ifRangeValidator.StartsWith("W/", StringComparison.OrdinalIgnoreCase);
-        return validatorIsEtag
-            ? !string.Equals(newEtag, _ifRangeValidator, StringComparison.Ordinal)
-            : !string.Equals(newLastModified, _ifRangeValidator, StringComparison.Ordinal);
+        var full = resp.StatusCode == HttpStatusCode.OK;
+        if (full && resp.Content.Headers.ContentLength is { } size && size != _chunks.TotalLength)
+            return true;
+
+        // 部分 206 会省略校验器，但返回的标识不能与已固定的版本冲突。
+        var tag = resp.Headers.ETag?.ToString();
+        var modified = resp.Content.Headers.LastModified?.ToString("R");
+        if (_etag != null && tag != null && _etag != tag) return true;
+        if (_lastModified != null && modified != null && _lastModified != modified) return true;
+        if (!full) return false;
+
+        // 200 也可能是 If-Range 失配后返回的整份新文件。必须有对应标识，或至少能核对总长。
+        if (_ifRangeValidator != null)
+            return _ifRangeValidator != (_ifRangeValidator.StartsWith('"') ? tag : modified);
+        return resp.Content.Headers.ContentLength == null || (_etag != null && tag == null);
     }
 
     /// <summary>致命失败：立刻中止本次运行（不走重试/看门狗），DownloadAsync 会抛出 _failError。</summary>
