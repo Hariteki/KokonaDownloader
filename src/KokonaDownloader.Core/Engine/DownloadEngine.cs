@@ -180,6 +180,7 @@ public sealed class DownloadEngine : IAsyncDisposable
             config.MaxConcurrentDownloads, config.SegmentedPartsDir ?? AppPaths.PartsDir, config.Http2Enabled);
         // 分段任务完成/失败时由 runner 直接回调写终态元数据，不再依赖轮询事后发现（DATA-M8）
         _segmented.TerminalCallback = PersistSegmentedTerminal;
+        _segmented.StartedCallback = _store.MarkSegmentStarted;
         // 启动时就把持久化的全局限速同步给分段引擎：aria2 由 EngineConfig/启动参数拿到，
         // 但 SegmentedTaskManager 的 _globalLimit 默认是 0；AppHost 又只会在设置"发生变化"时热更新，
         // 于是重启后已保存的全局限速对分段引擎任务不生效（实测设了 1 MB/s 仍跑满速）。
@@ -1563,10 +1564,13 @@ public sealed class DownloadEngine : IAsyncDisposable
             // 与 aria2 路径对齐：登记新建标记（进度浮窗靠它）、撤销墓碑、落元数据（重启/历史靠它）
             _newTaskGids[segGid] = 0;
             _tombstones.Unmark(req.Urls, req.Directory ?? _defaultDir);
+            bool queued = _segmented.AwaitingFirstStart(segGid);
             _store.AddMeta(segGid, new TaskMeta
             {
                 Gid = segGid,
                 TaskNumber = segNumber,
+                AwaitingFirstStart = queued,
+                SegmentConnections = segTask.Split,
                 Name = segTask.Name,
                 Urls = new List<string>(req.Urls),
                 Referer = req.Referer,
@@ -1577,6 +1581,9 @@ public sealed class DownloadEngine : IAsyncDisposable
                 IsBt = false,
                 Dir = segTask.Dir,
             });
+
+            // 队列可能在检查后、AddMeta 前补位，补清启动标记。
+            if (queued && !_segmented.AwaitingFirstStart(segGid)) _store.MarkSegmentStarted(segGid);
 
             // 极速完成竞态：runner 可能在上面的 AddMeta 之前就已结束，此时终态回调因查不到元数据而跳过；
             // 元数据登记完成后补写一次（若回调已在 AddMeta 后写过，重复写是幂等的）。

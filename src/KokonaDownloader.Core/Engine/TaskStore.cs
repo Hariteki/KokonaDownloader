@@ -21,6 +21,11 @@ public sealed class TaskMeta
     /// 旧版元数据无此字段时为 null。重启恢复靠它区分“显式名”与“初始唯一化显示名”（如 e (1).bin），避免把显示名误当显式名固定下来。
     /// </summary>
     public string? ExplicitFileName { get; set; }
+    /// <summary>仅尚未启动过的分段任务允许在没有断点时恢复。旧记录默认为 false。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AwaitingFirstStart { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int SegmentConnections { get; set; }
     public DateTime AddedAt { get; set; }
     public DateTime? FinishedAt { get; set; }
     public string? FinalState { get; set; }
@@ -171,6 +176,16 @@ public sealed class TaskStore
     {
         lock (_writeLock)
             _metas[gid] = meta;
+        ScheduleSave();
+    }
+
+    internal void MarkSegmentStarted(string gid)
+    {
+        lock (_writeLock)
+        {
+            if (!_metas.TryGetValue(gid, out var m) || !m.AwaitingFirstStart) return;
+            m.AwaitingFirstStart = false;
+        }
         ScheduleSave();
     }
 

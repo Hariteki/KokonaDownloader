@@ -201,6 +201,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     {
         if (entry.Removed || _disposing) return;
 
+        StartedCallback?.Invoke(entry.Gid);
         entry.Cts?.Dispose();
         entry.Cts = new CancellationTokenSource();
         var runCts = entry.Cts;
@@ -319,6 +320,12 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
     /// 不再依赖轮询线程事后发现。回调异常只记日志，不影响 runner 收尾与槽位释放。
     /// </summary>
     internal Action<DownloadTaskInfo>? TerminalCallback { get; set; }
+    internal Action<string>? StartedCallback { get; set; }
+
+    internal bool AwaitingFirstStart(string gid)
+    {
+        lock (_gate) return _tasks.TryGetValue(gid, out var e) && e.Runner == null;
+    }
 
     private void NotifyTerminal(Entry entry)
     {
@@ -480,6 +487,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
         {
             gids = _tasks.Values
                 .Where(e => e.State == SegmentedTaskState.Paused && !e.Starting && !e.Removed)
+                .OrderBy(e => e.Info.TaskNumber)
                 .Select(e => e.Gid)
                 .ToList();
         }
@@ -760,7 +768,9 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                     }
                 }
             }
-            if (!File.Exists(part)) continue;
+            bool hasPart = File.Exists(part);
+            if (!hasPart && (terminal || !m.AwaitingFirstStart || m.Urls.FirstOrDefault() is not { Length: > 0 } url
+                             || !Handles(url))) continue;
             if (terminal)
             {
                 // 清除终态标记：恢复后的任务重新成为"未完成"，避免与历史行重复或下次启动又被当成失败记录
@@ -770,7 +780,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                 m.ErrorMessage = null;
             }
 
-            var st = SegmentedHttpDownloader.TryLoadState(part + ".state.json");
+            var st = hasPart ? SegmentedHttpDownloader.TryLoadState(part + ".state.json") : null;
             long total = st?.TotalLength ?? 0;
             long completed = st is null
                 ? 0
@@ -807,7 +817,7 @@ public sealed class SegmentedTaskManager : IAsyncDisposable
                 State = TaskState.Paused,
                 AddedAt = m.AddedAt,
                 IsBt = false,
-                Split = _defaultConnections,
+                Split = m.SegmentConnections > 0 ? m.SegmentConnections : _defaultConnections,
                 TotalLength = total,
                 CompletedLength = completed,
                 SpeedLimit = Math.Max(0, m.SpeedLimit),
