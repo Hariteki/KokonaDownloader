@@ -1090,3 +1090,38 @@ test('右键浏览器下载发起失败不会放行下一次同链接下载', as
     await stub.close();
   }
 });
+
+test('子域显示所继承的父域规则，恢复时仅删除已经展示的规则', async () => {
+  __resetForceAttachmentCache();
+  const stub = await startStub();
+  const chrome = bootChromeWithForce(stub);
+  try {
+    await bootWorker(chrome);
+    const root = 'https://www.example.com/';
+    const url = 'https://cdn.example.com/download';
+    const update = (url, bypassed, ruleSite) =>
+      ask(chrome, { type: 'set-site-bypass', url, bypassed, ruleSite });
+    await update(url, true);
+    await update(root, true);
+    const localRule = await ask(chrome, { type: 'get-site-state', url });
+    assert.equal(localRule.ruleSite, 'cdn.example.com');
+    const inherited = await update(url, false, localRule.ruleSite);
+    assert.equal(inherited.site, 'cdn.example.com');
+    assert.equal(inherited.ruleSite, 'example.com');
+    assert.equal(inherited.bypassed, true);
+    const stale = await update(url, false, localRule.ruleSite);
+    assert.equal(stale.code, 'rule-changed');
+    assert.equal(stale.ruleSite, 'example.com');
+    const rules = chrome.__dnrRules();
+    assert.equal(rules.length, FORCE_ATTACHMENT_EXTENSIONS.length);
+    assert.ok(rules.every((r) => r.condition.excludedRequestDomains?.includes('example.com')));
+    const current = await ask(chrome, { type: 'get-site-state', url });
+    assert.equal(current.ruleSite, 'example.com');
+    const restored = await update(url, false, current.ruleSite);
+    assert.equal(restored.bypassed, false);
+    assert.equal((await ask(chrome, { type: 'get-site-state', url: root })).bypassed, false);
+    assert.ok(chrome.__dnrRules().every((r) => !r.condition.excludedRequestDomains));
+  } finally {
+    await stub.close();
+  }
+});

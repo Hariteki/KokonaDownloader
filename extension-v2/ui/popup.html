@@ -71,12 +71,13 @@
     .stack { display: flex; flex-direction: column; gap: 9px; }
     .row { margin: 0; }
 
-    .btn.site { color: #ffd28a; background: rgba(255, 178, 72, 0.10); border-color: rgba(255, 178, 72, 0.22); }
+    .btn.site { white-space: normal; overflow-wrap: anywhere; color: #ffd28a; background: rgba(255, 178, 72, 0.10); border-color: rgba(255, 178, 72, 0.22); }
     .btn.site:hover:not(:disabled) { background: rgba(255, 178, 72, 0.16); border-color: rgba(255, 178, 72, 0.34); }
     .btn.site.bypassed { color: #ff9d9d; background: rgba(255, 107, 107, 0.12); border-color: rgba(255, 107, 107, 0.30); }
     .btn.site.bypassed:hover:not(:disabled) { background: rgba(255, 107, 107, 0.18); border-color: rgba(255, 107, 107, 0.42); }
 
     .site-hint {
+      overflow-wrap: anywhere;
       margin: 7px 0 0;
       text-align: center;
       font-size: 11px;

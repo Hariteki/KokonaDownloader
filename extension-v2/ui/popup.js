@@ -36,10 +36,14 @@ async function getActiveTabUrl() {
   }
 }
 
-function applySiteUI(site, bypassed) {
-  const active = !!(site && bypassed);
+function applySiteUI(site, ruleSite = '') {
+  const active = !!(site && ruleSite);
+  siteBtn.dataset.ruleSite = ruleSite;
   siteBtn.classList.toggle('bypassed', active);
   siteHint.hidden = !active;
+  siteHint.textContent = active && ruleSite !== site
+    ? `当前网站沿用 ${ruleSite} 的规则。恢复将影响该域及其子域。`
+    : '已关闭接管本网站的下载';
   // 供验收脚本区分"JS 已完成站点识别"与静态初始 HTML
   siteBtn.dataset.site = site || '';
   siteBtn.dataset.ready = '1';
@@ -50,26 +54,26 @@ function applySiteUI(site, bypassed) {
     return;
   }
   siteBtn.disabled = false;
-  siteBtn.textContent = `${active ? '恢复接管本网站' : '不要接管本网站下载'} · ${site}`;
+  siteBtn.textContent = active ? `恢复接管 · ${ruleSite}` : `不要接管本网站下载 · ${site}`;
   siteBtn.title = active
-    ? `${site} 已整站不接管（含子域），点击恢复`
+    ? `移除 ${ruleSite} 的放行规则（含子域）`
     : `点击后 ${site} 全部页面都不接管`;
 }
 
 async function refreshSite() {
   tabUrl = await getActiveTabUrl();
   const r = await chrome.runtime.sendMessage({ type: 'get-site-state', url: tabUrl });
-  applySiteUI(r && r.ok ? r.site : '', !!(r && r.bypassed));
+  applySiteUI(r && r.ok ? r.site : '', r?.ruleSite);
 }
 
 siteBtn.addEventListener('click', async () => {
   if (siteBtn.disabled) return;
-  const next = !siteBtn.classList.contains('bypassed');
+  const ruleSite = siteBtn.dataset.ruleSite;
   siteBtn.disabled = true;
-  const r = await chrome.runtime.sendMessage({ type: 'set-site-bypass', url: tabUrl, bypassed: next });
+  const r = await chrome.runtime.sendMessage({ type: 'set-site-bypass', url: tabUrl, ruleSite, bypassed: !ruleSite });
   siteBtn.disabled = false;
-  if (r && r.ok) applySiteUI(r.site, r.bypassed);
-  else applySiteUI('', false);
+  if (r && (r.ok || r.code === 'rule-changed')) applySiteUI(r.site, r.ruleSite);
+  else applySiteUI('');
 });
 
 function setCaptureUI(enabled, source) {
@@ -107,7 +111,7 @@ captureToggle.addEventListener('keydown', (e) => {
 });
 
 async function refresh() {
-  await refreshSite().catch(() => applySiteUI('', false));
+  await refreshSite().catch(() => applySiteUI(''));
   const resp = await chrome.runtime.sendMessage({ type: 'get-status' });
   const settings = (resp && resp.settings) || {};
   const status = resp && resp.status;

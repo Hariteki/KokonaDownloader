@@ -5,7 +5,7 @@
 
 import {
   buildPayload, mapDownloadResponse, shouldCapture, normalizeSettings, urlKey, baseUrl,
-  probeNotice, siteKeyOf, hostBelongsToSite, isDownloadSiteBypassed, isSiteKeyBypassed,
+  probeNotice, siteKeyOf, hostBelongsToSite, isDownloadSiteBypassed, matchingBypassSite,
   parseNativeConfig,
 } from '../lib/logic.js';
 import { ping, verifyKey, postDownload } from '../lib/api.js';
@@ -503,17 +503,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         case 'get-site-state': {
           const site = siteKeyOf(msg.url || '');
-          const sites = await siteBypassList();
-          sendResponse({ ok: true, site, bypassed: isSiteKeyBypassed(site, sites) });
+          const ruleSite = matchingBypassSite(site, await siteBypassList());
+          sendResponse({ ok: true, site, ruleSite, bypassed: !!ruleSite });
           break;
         }
         case 'set-site-bypass': {
           const site = siteKeyOf(msg.url || '');
           if (!site) { sendResponse({ ok: false, code: 'no-site' }); break; }
-          const map = await setSiteBypass(site, msg.bypassed === true);
-          // 放行站点变化要同步 DNR：否则强制附件规则仍会改写该站点响应头（EXT-M5）
+          const bypassed = msg.bypassed === true;
+          const target = bypassed ? site : msg.ruleSite || site;
+          if (!bypassed) {
+            // 只移除弹窗明确展示的那一项。若规则已变化，先刷新操作范围。
+            const current = matchingBypassSite(site, await siteBypassList());
+            if (current !== target) {
+              sendResponse({ ok: false, code: 'rule-changed', site, ruleSite: current, bypassed: !!current });
+              break;
+            }
+          }
+          const map = await setSiteBypass(target, bypassed);
           await syncForceAttachment({ force: true });
-          sendResponse({ ok: true, site, bypassed: isSiteKeyBypassed(site, map) });
+          const ruleSite = matchingBypassSite(site, map);
+          sendResponse({ ok: true, site, ruleSite, bypassed: !!ruleSite });
           break;
         }
         case 'toggle-intercept': {
