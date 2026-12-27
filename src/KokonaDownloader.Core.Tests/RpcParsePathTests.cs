@@ -118,6 +118,34 @@ public class RpcParsePathTests
         return (server, new Aria2RpcClient("127.0.0.1", server.Port, "s3cret"));
     }
 
+    [Fact]
+    public async Task 配额更新失败后恢复旧值仍要重新下发()
+    {
+        using var server = new FakeRpc();
+        const string ok = """{"jsonrpc":"2.0","id":"1","result":"OK"}""";
+        server.Body = ok;
+        string work = TestEnv.NewWorkDir();
+        try
+        {
+            await using var engine = new DownloadEngine(new EngineConfig
+            {
+                WorkDir = work, DefaultDownloadDir = work, SegmentedPartsDir = Path.Combine(work, "parts"),
+                RpcPort = server.Port, Aria2Path = "unused"
+            }, new TaskStore(Path.Combine(work, "tasks.json")));
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            Assert.Equal(1, server.RequestCount);
+
+            // 上次更新未收到有效回执，不能断定引擎仍按旧值运行。
+            server.Body = """{"jsonrpc":"2.0","id":"2","error":{"code":1,"message":"busy"}}""";
+            await Assert.ThrowsAsync<Aria2RpcException>(() => engine.SetGlobalSpeedLimitAsync(2048));
+            server.Body = ok;
+            await engine.SetGlobalSpeedLimitAsync(1024);
+            Assert.Equal(3, server.RequestCount);
+        }
+        finally { Directory.Delete(work, true); }
+    }
+
     [Theory]
     [InlineData("delayed")]
     [InlineData("rejected")]

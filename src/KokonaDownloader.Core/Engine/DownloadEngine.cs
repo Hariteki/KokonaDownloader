@@ -384,6 +384,8 @@ public sealed class DownloadEngine : IAsyncDisposable
 
             var next = (ProcessStartedAt, budget.AriaSlots, budget.AriaRate);
             if (_appliedAriaBudget == next) return;
+            // RPC 可能在引擎已更新后丢失响应。只有收到回执时才能重新缓存配额。
+            _appliedAriaBudget = null;
             await _client.ChangeGlobalOptionAsync(new Dictionary<string, string>
             {
                 ["max-concurrent-downloads"] = budget.AriaSlots.ToString(),
