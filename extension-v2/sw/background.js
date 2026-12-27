@@ -92,10 +92,12 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
  * 必须"先记再下"——onCreated 可能同步于 download() 的 Promise 之前到达。
  */
 async function browserDownload(url) {
-  await addBypass(urlKey(url));
+  const key = urlKey(url);
+  await addBypass(key);
   try {
     await chrome.downloads.download({ url, conflictAction: 'uniquify' });
   } catch (e) {
+    await consumeBypass(key);
     notify('海兔下载器', '浏览器无法下载该链接：' + (e && e.message ? e.message : e));
   }
 }
@@ -177,7 +179,11 @@ async function handleCreated(item) {
   if (!item || !item.url) return;
 
   // 自己发起的请求不接管
-  if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return;
+  if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) {
+    // 自己发起的下载也要消费放行记录，避免同一链接的下一次点击被跳过。
+    await consumeBypass(urlKey(item.url));
+    return;
+  }
 
   const settings = await loadSettings();
   const sessionStart = await getSessionStart();
@@ -198,11 +204,10 @@ async function handleCreated(item) {
 
   let ownsLock = false;
   try {
+    // 只有相同的下载 ID 才是回放。用户重新点击相同 URL 时由客户端判断任务是否仍在进行。
+    const replayKey = 'download:' + item.id;
     const recent = await recentForwards();
-    if (recent[key] && Date.now() - recent[key] < RECENT_WINDOW_MS) {
-      await cancelAndErase(item.id);
-      return;
-    }
+    if (recent[replayKey] && Date.now() - recent[replayKey] < RECENT_WINDOW_MS) return;
 
     // 立刻暂停浏览器下载：从 onCreated 到转发完成之间，浏览器可能已经下了几十 MB，
     // 大文件甚至会直接下完（Edge 对 exe 还会弹自己的安全提示）。暂停只停传输，
@@ -251,7 +256,7 @@ async function handleCreated(item) {
       await refreshBadge();
       return;
     }
-    await markForwarded(key);
+    await markForwarded(replayKey);
     // 转发期间若浏览器已下完，不能再取消/擦除：保留浏览器历史，避免用户两头落空（EXT-M1）
     if (await isStillInProgress(item.id)) await cancelAndErase(item.id);
     else await clearPausedByCapture(item.id);
