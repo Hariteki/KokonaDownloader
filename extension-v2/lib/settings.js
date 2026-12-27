@@ -7,7 +7,7 @@ const KEY_SESSION_START = 'sessionStartMs';
 const KEY_RECENT = 'recentForwards';
 const KEY_BYPASS = 'bypassOnce';
 const KEY_SITE_BYPASS = 'siteBypass';
-const KEY_PAUSED_BY_CAPTURE = 'pausedByCapture';
+const KEY_PAUSED_DOWNLOADS = 'pausedByCapture';
 
 /** 一次性放行名单的有效期：浏览器重新发起下载通常在一两秒内，5 分钟足够宽松。 */
 const BYPASS_TTL_MS = 5 * 60 * 1000;
@@ -34,23 +34,6 @@ export async function getSessionStart() {
   const now = Date.now();
   await chrome.storage.session.set({ [KEY_SESSION_START]: now });
   return now;
-}
-
-/** 最近转发记录（SW 重启后仍能挡重复项），写入时顺带清理 5 分钟前的老记录。 */
-export async function recentForwards() {
-  const obj = await chrome.storage.session.get(KEY_RECENT);
-  return (obj && obj[KEY_RECENT]) || {};
-}
-
-export async function markForwarded(key) {
-  const now = Date.now();
-  const map = await recentForwards();
-  const next = {};
-  for (const [k, at] of Object.entries(map)) {
-    if (now - at < 5 * 60 * 1000) next[k] = at;
-  }
-  next[key] = now;
-  await chrome.storage.session.set({ [KEY_RECENT]: next });
 }
 
 /**
@@ -98,37 +81,57 @@ export async function setSiteBypass(site, bypassed) {
   return map;
 }
 
-/* ---------------- 被扩展暂停过的下载（SW 被终止后的恢复依据，storage.session） ---------------- */
+/* ---------------- 接管中的浏览器下载（SW 重启后继续收尾） ---------------- */
 
-export async function markPausedByCapture(id) {
-  if (typeof id !== 'number') return;
-  try {
-    const obj = await chrome.storage.session.get(KEY_PAUSED_BY_CAPTURE);
-    const list = Array.isArray(obj && obj[KEY_PAUSED_BY_CAPTURE]) ? obj[KEY_PAUSED_BY_CAPTURE].slice() : [];
-    if (!list.includes(id)) list.push(id);
-    await chrome.storage.session.set({ [KEY_PAUSED_BY_CAPTURE]: list });
-  } catch { /* 忽略 */ }
-}
+const RECENT_WINDOW_MS = 5 * 60 * 1000;
+let captureWrites = Promise.resolve();
 
-export async function clearPausedByCapture(id) {
-  if (typeof id !== 'number') return;
-  try {
-    const obj = await chrome.storage.session.get(KEY_PAUSED_BY_CAPTURE);
-    const list = Array.isArray(obj && obj[KEY_PAUSED_BY_CAPTURE]) ? obj[KEY_PAUSED_BY_CAPTURE] : [];
-    if (!list.includes(id)) return;
-    const next = list.filter((x) => x !== id);
-    if (next.length > 0) await chrome.storage.session.set({ [KEY_PAUSED_BY_CAPTURE]: next });
-    else await chrome.storage.session.remove(KEY_PAUSED_BY_CAPTURE);
-  } catch { /* 忽略 */ }
-}
-
-export async function listPausedByCapture() {
-  try {
-    const obj = await chrome.storage.session.get(KEY_PAUSED_BY_CAPTURE);
-    return Array.isArray(obj && obj[KEY_PAUSED_BY_CAPTURE]) ? obj[KEY_PAUSED_BY_CAPTURE].slice() : [];
-  } catch {
-    return [];
+function pendingMap(data) {
+  const saved = data[KEY_PAUSED_DOWNLOADS];
+  // 旧版只记暂停 ID。已转发但还没清理的下载需要继续取消。
+  if (Array.isArray(saved)) {
+    return Object.fromEntries(saved.map((id) => [id, data[KEY_RECENT]?.['download:' + id] ? 'cancel' : 'resume']));
   }
+  return { ...saved };
+}
+
+export async function pendingDownloads() {
+  return pendingMap(await chrome.storage.session.get([KEY_PAUSED_DOWNLOADS, KEY_RECENT]));
+}
+
+/**
+ * 暂停前登记 resume；客户端接单后改为 cancel；收尾成功才删除。
+ * 同一 SW 内串行读改写，防止并发下载互相覆盖。只按下载 ID 防回放，不拦同 URL 的新下载。
+ */
+export function setDownloadAction(id, action) {
+  const write = captureWrites.then(async () => {
+    if (!Number.isInteger(id)) return false;
+    const data = await chrome.storage.session.get([KEY_PAUSED_DOWNLOADS, KEY_RECENT]);
+    const pending = pendingMap(data);
+    const recent = data[KEY_RECENT] || {};
+    const key = 'download:' + id;
+    const now = Date.now();
+    const patch = { [KEY_PAUSED_DOWNLOADS]: pending };
+    if (action === 'resume') {
+      if (id in pending || now - recent[key] < RECENT_WINDOW_MS) return false;
+      pending[id] = 'resume';
+    } else if (action === 'cancel') {
+      pending[id] = 'cancel';
+      const kept = Object.fromEntries(Object.entries(recent).filter(([, at]) => now - at < RECENT_WINDOW_MS));
+      kept[key] = now;
+      patch[KEY_RECENT] = kept;
+    } else {
+      delete pending[id];
+      if (!Object.keys(pending).length) {
+        await chrome.storage.session.remove(KEY_PAUSED_DOWNLOADS);
+        return true;
+      }
+    }
+    await chrome.storage.session.set(patch);
+    return true;
+  });
+  captureWrites = write.catch(() => {});
+  return write;
 }
 
 export function defaultsForUi() {

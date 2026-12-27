@@ -90,7 +90,7 @@ export function makeChrome(options = {}) {
         return [{
           id: q && q.id,
           state: options.downloadState || 'in_progress',
-          paused: options.paused === true,
+          paused: options.paused ?? true,
         }];
       },
     },

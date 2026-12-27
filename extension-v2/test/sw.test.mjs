@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { makeChrome } from './fake-chrome.mjs';
+import { pendingDownloads, setDownloadAction } from '../lib/settings.js';
 import { __resetForceAttachmentCache } from '../lib/dnr.js';
 import { FORCE_ATTACHMENT_EXTENSIONS, FORCE_ATTACHMENT_RULE_IDS, describeForceAttachment } from '../lib/force-attachment.js';
 
@@ -1121,6 +1122,101 @@ test('子域显示所继承的父域规则，恢复时仅删除已经展示的�
     assert.equal(restored.bypassed, false);
     assert.equal((await ask(chrome, { type: 'get-site-state', url: root })).bypassed, false);
     assert.ok(chrome.__dnrRules().every((r) => !r.condition.excludedRequestDomains));
+  } finally {
+    await stub.close();
+  }
+});
+
+test('客户端接单后查询或取消失败，唤醒时只重试取消，不重新转发或恢复', async () => {
+  const stub = await startStub();
+  try {
+    const first = bootChrome(stub);
+    const search = first.downloads.search;
+    let checks = 0;
+    first.downloads.search = async (q) => {
+      if (q.id === 31 && ++checks === 2) throw new Error('search failed');
+      return search(q);
+    };
+    first.downloads.cancel = async () => { throw new Error('cancel failed'); };
+    await bootWorker(first);
+    const items = [31, 32].map((id) => makeDownloadItem({ id, url: fileUrl(stub, id + '.zip') }));
+    for (const item of items) first.downloads.onCreated.__fire(item);
+    assert.equal(await waitFor(() => first.__callsOf('notifications.create').length === 2), true);
+    assert.equal(stub.downloads().length, 2);
+    assert.equal(first.__callsOf('downloads.erase').length, 0);
+    assert.equal(first.__callsOf('downloads.resume').length, 0);
+    assert.deepEqual(await pendingDownloads(), { 31: 'cancel', 32: 'cancel' });
+
+    const next = bootChrome(stub, { session: first.storage.session.data });
+    next.downloads.search = async ({ id }) => [{ id, state: 'in_progress', paused: true }];
+    await bootWorker(next);
+    for (const item of items) next.downloads.onCreated.__fire(item);
+    assert.equal(await waitFor(() => next.__callsOf('downloads.erase').length === 2), true);
+    await wait(100);
+    assert.deepEqual(await pendingDownloads(), {});
+    assert.deepEqual(next.__callsOf('downloads.cancel').map((c) => c.args[0]), [31, 32]);
+    assert.deepEqual(next.__callsOf('downloads.erase').map((c) => c.args[0]), [
+      { id: 31, state: 'interrupted' }, { id: 32, state: 'interrupted' },
+    ]);
+    assert.equal(next.__callsOf('downloads.pause').length, 0);
+    assert.equal(next.__callsOf('downloads.resume').length, 0);
+    assert.equal(stub.downloads().length, 2);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('并发登记和收尾保留其他下载，唤醒不再取消已完成或用户已恢复的下载', async () => {
+  const first = makeChrome();
+  await bootWorker(first);
+  const ids = [101, 102, 103, 104];
+  const claims = await Promise.all([...ids, 104].map((id) => setDownloadAction(id, 'resume')));
+  assert.deepEqual(claims, [true, true, true, true, false]);
+  assert.deepEqual(Object.keys(await pendingDownloads()), ids.map(String));
+  await Promise.all([
+    setDownloadAction(101, 'cancel'), setDownloadAction(102, null), setDownloadAction(103, 'cancel'),
+  ]);
+  assert.deepEqual(await pendingDownloads(), { 101: 'cancel', 103: 'cancel', 104: 'resume' });
+
+  const next = makeChrome({ session: first.storage.session.data });
+  next.downloads.search = async ({ id }) => [{
+    id, state: id === 101 ? 'complete' : 'in_progress', paused: id === 104,
+  }];
+  await bootWorker(next);
+  assert.equal(await waitFor(() => next.__callsOf('downloads.resume').length === 1), true);
+  assert.deepEqual(next.__callsOf('downloads.resume')[0].args, [104]);
+  assert.equal(next.__callsOf('downloads.cancel').length, 0);
+  assert.equal(next.__callsOf('downloads.erase').length, 0);
+  assert.deepEqual(await pendingDownloads(), {});
+});
+
+test('同一链接并发转发失败时保留所有原生下载', async () => {
+  const stub = await startStub({ mode: 'server-error' });
+  try {
+    const chrome = bootChrome(stub);
+    await bootWorker(chrome);
+    for (const id of [51, 52]) {
+      chrome.downloads.onCreated.__fire(makeDownloadItem({ id, url: fileUrl(stub, 'same.zip') }));
+    }
+    assert.equal(await waitFor(() => chrome.__callsOf('downloads.resume').length === 2), true);
+    assert.equal(stub.downloads().length, 1);
+    assert.equal(chrome.__callsOf('downloads.cancel').length, 0);
+    assert.equal(chrome.__callsOf('downloads.erase').length, 0);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('并发下载不同地址各自等待客户端接单', async () => {
+  const stub = await startStub({ downloadDelayMs: 60 });
+  const chrome = bootChrome(stub);
+  try {
+    await bootWorker(chrome);
+    for (const [id, name] of [[61, 'Aa.zip'], [62, 'B@.zip']]) {
+      chrome.downloads.onCreated.__fire(makeDownloadItem({ id, url: fileUrl(stub, name) }));
+    }
+    assert.equal(await waitFor(() => chrome.__callsOf('downloads.cancel').length === 2), true);
+    assert.equal(stub.downloads().length, 2);
   } finally {
     await stub.close();
   }
