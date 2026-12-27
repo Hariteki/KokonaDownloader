@@ -63,6 +63,7 @@ async function startStub(opts = {}) {
       if (req.url === '/api/settings') {
         if (req.method === 'POST') {
           patchCalls += 1;
+          if (opts.rejectPatch) return send(503, { ok: false });
           try { intercept = JSON.parse(body || '{}').interceptBrowserDownloads === true; } catch { }
           return send(200, { ok: true });
         }
@@ -769,36 +770,37 @@ test('一键开启接管（在线）：写客户端，之后下载被接管', as
   }
 });
 
-test('一键关闭接管（离线）：回退本地并记 pending，客户端上线后追平', async () => {
-  // 先离线：端口 1 几乎肯定没人监听
-  const chrome = bootChrome({ port: 1 }, {
-    local: { settings: { host: '127.0.0.1', port: 1, secret: 's3cret', autoCapture: true } },
-  });
+test('离线开关跨浏览器重启保留，客户端写回成功后才移除', async () => {
+  const chrome = bootChrome({ port: 1 });
   await bootWorker(chrome);
+  const result = await sendToggle(chrome, false);
+  assert.equal(result.source, 'local');
+  assert.equal(chrome.storage.local.data.settings.autoCapture, false);
+  assert.equal(chrome.storage.local.data.pendingIntercept, false);
 
-  const r = await sendToggle(chrome, false);
-  assert.equal(r.ok, true);
-  assert.equal(r.source, 'local', '离线时应回退本地设置');
+  // 模拟浏览器重启，仅保留 storage.local。客户端上线后第一次拒绝写入。
+  const opts = { intercept: true, rejectPatch: true };
+  const stub = await startStub(opts);
+  try {
+    const local = structuredClone(chrome.storage.local.data);
+    local.settings.port = stub.port;
+    const restarted = bootChrome(stub, { local });
+    await bootWorker(restarted);
+    await Promise.all(restarted.runtime.onStartup.__fire());
+    assert.equal(stub.currentIntercept(), true);
+    assert.equal(restarted.storage.local.data.pendingIntercept, false);
+    assert.equal(stub.patchCalls(), 1);
 
-  // 本地 autoCapture 被改成 false，且记了 pending
-  const local = await chrome.storage.local.get('settings');
-  assert.equal(local.settings.autoCapture, false, '离线时本地 autoCapture 没被关掉');
-  assert.equal(chrome.storage.session.data['pendingIntercept'], false, '没有记 pending（上线后无法追平）');
-
-  // 上线：同一个 chrome（同一份 storage.session）让客户端可达，触发一次 get-status 即追平
-  const stub = await startStub({ intercept: true });
-  chrome.storage.local.data.settings.port = stub.port;
-  chrome.storage.local.data.settings.host = '127.0.0.1';
-  chrome.storage.local.data.settings.secret = 's3cret';
-
-  const status = await new Promise((resolve) => {
-    chrome.runtime.onMessage.__fire({ type: 'get-status' }, {}, resolve);
-  });
-  assert.equal(status.ok, true);
-  assert.equal(stub.currentIntercept(), false, '上线后 pending 没有追平到客户端');
-  assert.equal(chrome.storage.session.data['pendingIntercept'], undefined, '追平后 pending 应被清除');
-
-  await stub.close();
+    opts.rejectPatch = false;
+    const status = await ask(restarted, { type: 'get-status' });
+    assert.equal(status.intercept.enabled, false);
+    assert.equal(stub.currentIntercept(), false);
+    assert.equal(restarted.storage.local.data.pendingIntercept, undefined);
+    await ask(restarted, { type: 'get-status' });
+    assert.equal(stub.patchCalls(), 2, '已经同步的选择不应反复覆盖客户端');
+  } finally {
+    await stub.close();
+  }
 });
 
 /* ---------------- 自动配对（本机消息宿主） ---------------- */
